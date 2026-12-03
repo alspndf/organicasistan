@@ -1,14 +1,19 @@
 'use strict';
 
 /**
- * DB bridge — calls the web app's bot API instead of accessing SQLite directly.
- * Works both locally (http://localhost:3000) and on Railway.
+ * Web uygulamasının bot API'sine köprü. Veritabanı TEK gerçek kaynaktır.
+ *
+ * Eski sürümden farklar:
+ *  - Hatalar yutulmuyor: loglanıyor, ağ hatasında bir kez daha deneniyor.
+ *  - Yazma işlemleri Promise döndürüyor (başarılı mı bilinsin diye).
+ *  - Bekleyen yazma sayısı (inflight) takip ediliyor; senkron sırasında DB'den yenileme yapılmasın diye.
+ *  - Sabit "organic-bot-internal" yedek şifresi KALDIRILDI.
  */
 
-const WEB_URL = process.env.WEB_APP_URL || 'http://localhost:3000';
-const SECRET  = process.env.BOT_SECRET  || 'organic-bot-internal';
-
+const WEB_URL = (process.env.WEB_APP_URL || 'http://localhost:3000').replace(/\/$/, '');
+const SECRET  = process.env.BOT_SECRET || '';
 const USER_ID = process.env.WEB_USER_ID || '';
+const { todayStr } = require('./lib/util');
 
 const HEADERS = {
   'Content-Type': 'application/json',
@@ -16,105 +21,107 @@ const HEADERS = {
   'x-bot-user-id': USER_ID,
 };
 
-const TODAY = () => new Date().toISOString().split('T')[0];
+let inflight = 0;
 
-/** Upsert a task into the web app DB (fire-and-forget). */
-function syncTask(task, date) {
-  fetch(`${WEB_URL}/api/bot/tasks`, {
-    method:  'POST',
-    headers: HEADERS,
-    body:    JSON.stringify({ ...task, date: date || TODAY() }),
-  }).catch(e => console.warn('[DB-Adapter] syncTask error:', e.message));
-}
-
-/** Update task status (fire-and-forget). */
-function updateTaskStatus(taskId, status) {
-  fetch(`${WEB_URL}/api/bot/tasks`, {
-    method:  'PATCH',
-    headers: HEADERS,
-    body:    JSON.stringify({ id: taskId, status }),
-  }).catch(e => console.warn('[DB-Adapter] updateTaskStatus error:', e.message));
-}
-
-/** Delete a task (fire-and-forget). */
-function deleteTask(taskId) {
-  fetch(`${WEB_URL}/api/bot/tasks?id=${encodeURIComponent(taskId)}`, {
-    method:  'DELETE',
-    headers: HEADERS,
-  }).catch(e => console.warn('[DB-Adapter] deleteTask error:', e.message));
-}
-
-/** Returns today's non-done tasks. Returns a Promise. */
-async function getTodayTasks() {
+async function request(method, path, body, timeoutMs = 10000) {
+  const ctrl  = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const date = TODAY();
-    const res  = await fetch(`${WEB_URL}/api/bot/tasks?date=${date}`, { headers: HEADERS });
-    if (!res.ok) return [];
-    return await res.json();
+    const res = await fetch(`${WEB_URL}${path}`, {
+      method,
+      headers: HEADERS,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) {
+      console.warn(`[DB] ${method} ${path} → HTTP ${res.status}`);
+      return { ok: false, status: res.status, data: null };
+    }
+    const data = await res.json().catch(() => null);
+    return { ok: true, status: res.status, data };
   } catch (e) {
-    console.warn('[DB-Adapter] getTodayTasks error:', e.message);
-    return [];
+    console.warn(`[DB] ${method} ${path} hata: ${e.message}`);
+    return { ok: false, status: 0, data: null, error: e.message };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-/** Save a daily routine to the web app DB (fire-and-forget). */
-function saveRoutine(text, time) {
-  fetch(`${WEB_URL}/api/bot/routines`, {
-    method:  'POST',
-    headers: HEADERS,
-    body:    JSON.stringify({ text, time: time || null }),
-  }).catch(e => console.warn('[DB-Adapter] saveRoutine error:', e.message));
+/** Yazma: sayaçlı ve ağ hatasında bir kez yeniden dener. */
+async function write(method, path, body) {
+  inflight++;
+  try {
+    let r = await request(method, path, body);
+    if (!r.ok && r.status === 0) {           // ağ hatası / zaman aşımı
+      await new Promise(res => setTimeout(res, 800));
+      r = await request(method, path, body);
+    }
+    return r.ok;
+  } finally {
+    inflight--;
+  }
 }
 
-/** Fetch all saved daily routines. Returns a Promise. */
+const isReady = () => !!(SECRET && USER_ID);
+
+// ── Görevler ────────────────────────────────────────────────────────────────
+const syncTask = (task, date) =>
+  write('POST', '/api/bot/tasks', {
+    id: task.id, title: task.title, time: task.time, status: task.status || 'pending',
+    date: date || todayStr(),
+  });
+
+const updateTaskStatus = (id, status) => write('PATCH', '/api/bot/tasks', { id, status });
+const deleteTask       = id => write('DELETE', `/api/bot/tasks?id=${encodeURIComponent(id)}`);
+
+/** Belirli günün görevleri. Başarısızsa null (boş liste ile karıştırılmasın). */
+async function getTasks(date) {
+  const r = await request('GET', `/api/bot/tasks?date=${date || todayStr()}`);
+  return r.ok && Array.isArray(r.data) ? r.data : null;
+}
+
+// ── Rutinler ────────────────────────────────────────────────────────────────
+const saveRoutine   = (text, time) => write('POST', '/api/bot/routines', { text, time: time || null });
+const deleteRoutine = id => write('DELETE', `/api/bot/routines?id=${encodeURIComponent(id)}`);
 async function getRoutines() {
-  try {
-    const res = await fetch(`${WEB_URL}/api/bot/routines`, { headers: HEADERS });
-    if (!res.ok) return [];
-    return await res.json();
-  } catch (e) {
-    console.warn('[DB-Adapter] getRoutines error:', e.message);
-    return [];
-  }
+  const r = await request('GET', '/api/bot/routines');
+  return r.ok && Array.isArray(r.data) ? r.data : null;
 }
 
-/** Load saved conversation history. Returns a Promise. */
+// ── Konuşma geçmişi ─────────────────────────────────────────────────────────
 async function getConversationHistory() {
-  try {
-    const res = await fetch(`${WEB_URL}/api/bot/history`, { headers: HEADERS });
-    if (!res.ok) return [];
-    return await res.json();
-  } catch (e) {
-    console.warn('[DB-Adapter] getConversationHistory error:', e.message);
-    return [];
-  }
+  const r = await request('GET', '/api/bot/history');
+  return r.ok && Array.isArray(r.data) ? r.data : [];
 }
+const saveConversationHistory = messages => write('PUT', '/api/bot/history', messages);
 
-/** Persist conversation history (fire-and-forget). */
-function saveConversationHistory(messages) {
-  fetch(`${WEB_URL}/api/bot/history`, {
-    method: 'PUT',
-    headers: HEADERS,
-    body: JSON.stringify(messages),
-  }).catch(e => console.warn('[DB-Adapter] saveConversationHistory error:', e.message));
-}
-
-/** Fetch Google Calendar events for a given date. Returns a Promise. */
+// ── Takvim ──────────────────────────────────────────────────────────────────
 async function getCalendarEvents(date) {
-  try {
-    const d   = date || TODAY();
-    const res = await fetch(`${WEB_URL}/api/bot/calendar?date=${d}`, { headers: HEADERS });
-    if (!res.ok) return [];
-    return await res.json();
-  } catch (e) {
-    console.warn('[DB-Adapter] getCalendarEvents error:', e.message);
-    return [];
-  }
+  const r = await request('GET', `/api/bot/calendar?date=${date || todayStr()}`);
+  return r.ok ? r.data : null;
+}
+
+// ── Hafıza / kişilik / ayarlar ──────────────────────────────────────────────
+/** → { names:{assistantName,userName}, persona:{}, settings:{}, facts:[{key,text,category,at}], weekly:{}, schedules:[] } */
+async function getMemory() {
+  const r = await request('GET', '/api/bot/memory');
+  return r.ok ? r.data : null;
+}
+const putMemory    = (type, key, value) => write('PUT', '/api/bot/memory', { type, key, value });
+const deleteMemory = (type, key) => write('DELETE', `/api/bot/memory?type=${encodeURIComponent(type)}&key=${encodeURIComponent(key)}`);
+
+// ── E-posta ─────────────────────────────────────────────────────────────────
+async function analyzeEmails() {
+  const r = await request('POST', '/api/email/bot-analyze', {}, 45000);
+  return r;
 }
 
 module.exports = {
-  syncTask, updateTaskStatus, deleteTask, getTodayTasks,
-  saveRoutine, getRoutines,
+  isReady, inflight: () => inflight,
+  syncTask, updateTaskStatus, deleteTask, getTasks,
+  saveRoutine, deleteRoutine, getRoutines,
   getConversationHistory, saveConversationHistory,
   getCalendarEvents,
+  getMemory, putMemory, deleteMemory,
+  analyzeEmails,
 };

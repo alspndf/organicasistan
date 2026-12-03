@@ -5,13 +5,16 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
 }
 
+// Tüm "bugün / şimdi" hesapları tek saat diliminde yapılır (sunucu UTC olsa bile).
+// Eski sürüm toISOString() kullanıyordu: İstanbul'da 00:00–03:00 arası bir önceki günü veriyordu.
+const APP_TZ = 'Europe/Istanbul'
+
 export function today(): string {
-  return new Date().toISOString().split('T')[0]
+  return new Date().toLocaleDateString('sv-SE', { timeZone: APP_TZ })
 }
 
 export function nowHH(): string {
-  const d = new Date()
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  return new Date().toLocaleTimeString('en-GB', { timeZone: APP_TZ, hour: '2-digit', minute: '2-digit', hour12: false })
 }
 
 export function parseTime(raw: string | null | undefined): string | null {

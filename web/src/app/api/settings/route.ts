@@ -20,7 +20,7 @@ export async function GET() {
         dailyPlanTime: '09:00',
         timezone: 'Europe/Istanbul',
         assistantName: 'Yeliz',
-        userName: 'Alp Bey',
+        userName: '',
         notifyTelegram: true,
         notifyWeb: true,
       },
@@ -99,7 +99,7 @@ export async function PUT(req: NextRequest) {
         dailyPlanTime: (updateData.dailyPlanTime as string) || '09:00',
         timezone: (updateData.timezone as string) || 'Europe/Istanbul',
         assistantName: (updateData.assistantName as string) || 'Yeliz',
-        userName: (updateData.userName as string) || 'Alp Bey',
+        userName: (updateData.userName as string) || '',
       },
     })
 

@@ -2,9 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { getCalendarEvents } from '@/lib/google-calendar'
 
-function isBotAuthorized(req: NextRequest) {
-  return req.headers.get('x-bot-secret') === (process.env.BOT_SECRET || 'organic-bot-internal')
-}
+import { isBotAuthorized } from '@/lib/bot-auth'
 
 async function getBotUser(req: NextRequest) {
   const userId = req.headers.get('x-bot-user-id')
@@ -20,7 +18,8 @@ export async function GET(req: NextRequest) {
   const user = await getBotUser(req)
   if (!user) return NextResponse.json({ error: 'No user' }, { status: 404 })
 
-  const date = req.nextUrl.searchParams.get('date') || new Date().toISOString().split('T')[0]
+  const q = req.nextUrl.searchParams.get('date')
+  const date = q && /^\d{4}-\d{2}-\d{2}$/.test(q) ? q : new Date().toLocaleDateString('sv-SE', { timeZone: 'Europe/Istanbul' })
 
   try {
     const events = await getCalendarEvents(user.id, date)

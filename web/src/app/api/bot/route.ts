@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { auth } from '@/lib/auth'
 import { prisma } from '@/lib/prisma'
 import { decrypt } from '@/lib/encryption'
-import { startBot, stopBot, getBotStatus, sendBotCommand } from '@/lib/bot-manager'
+import { startBot, stopBot, getBotStatus } from '@/lib/bot-manager'
 
 export async function GET() {
   const session = await auth()
@@ -30,7 +30,7 @@ export async function POST(req: NextRequest) {
 
     const env: Record<string, string> = {
       WEB_APP_URL:  process.env.NEXTAUTH_URL || 'http://localhost:3000',
-      BOT_SECRET:   process.env.BOT_SECRET  || 'organic-bot-internal',
+      BOT_SECRET:   process.env.BOT_SECRET || '',
       WEB_USER_ID:        session.user.id as string,
       BOT_USER_NAME:      settings?.userName || user?.name || 'Kullanıcı',
       BOT_ASSISTANT_NAME: settings?.assistantName || 'Yeliz',
@@ -54,6 +54,7 @@ export async function POST(req: NextRequest) {
     }
 
     const missing = []
+    if (!env.BOT_SECRET) missing.push('BOT_SECRET (sunucu ortam değişkeni)')
     if (!env.TELEGRAM_BOT_TOKEN) missing.push('Telegram Bot Token')
     if (!env.TELEGRAM_CHAT_ID)   missing.push('Telegram Chat ID')
     if (!env.ANTHROPIC_API_KEY)  missing.push('Anthropic API Anahtarı')
@@ -66,14 +67,6 @@ export async function POST(req: NextRequest) {
     }
 
     return NextResponse.json(startBot(env, session.user.id as string))
-  }
-
-  if (action === 'wa-connect') {
-    return NextResponse.json(sendBotCommand(session.user.id as string, 'WA_CONNECT'))
-  }
-
-  if (action === 'wa-disconnect') {
-    return NextResponse.json(sendBotCommand(session.user.id as string, 'WA_DISCONNECT'))
   }
 
   return NextResponse.json({ error: 'Geçersiz işlem.' }, { status: 400 })

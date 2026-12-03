@@ -17,8 +17,8 @@ const call = (path) =>
     .then((d) => console.log(`[CRON] ${path}`, d))
     .catch((e) => console.error(`[CRON] ${path} error:`, e.message))
 
-// 09:00 — daily plan summary via Telegram
-cron.schedule('0 9 * * *', () => call('/api/cron/daily-plan'), { timezone: 'Europe/Istanbul' })
+// NOT: 09:00 "günün planı" mesajı artık Telegram botunun sabah mesajıdır (kişiselleştirilmiş, ayarlardan saati değişir).
+// Burada ayrıca göndermek aynı saatte çift mesaj üretiyordu; /api/cron/daily-plan endpoint'i el ile çağrılabilir durumda kalır.
 
 // Every minute — fire pending reminders
 cron.schedule('* * * * *', () => call('/api/cron/reminders'))
@@ -26,4 +26,5 @@ cron.schedule('* * * * *', () => call('/api/cron/reminders'))
 // Every hour — email check for configured users
 cron.schedule('0 * * * *', () => call('/api/cron/email-check'))
 
-console.log('[CRON] Runner started. Jobs: daily-plan(09:00 Istanbul), reminders(1min), email-check(hourly)')
+if (!SECRET) console.warn('[CRON] ⚠️ CRON_SECRET tanımlı değil — endpoint\'ler istekleri reddedecek. Ortam değişkenini ayarla.')
+console.log('[CRON] Runner started. Jobs: reminders(1min), email-check(hourly)')

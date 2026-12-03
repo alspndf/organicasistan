@@ -1,428 +1,154 @@
 /**
- * Organic Assistant — Claude Tool-Use Agent
- * Claude = Agent with tools, conversation memory, proactive behavior.
+ * Organic Assistant — Telegram botu (v2)
  *
- * Flow:
- *   User message → conversationHistory → Claude tool-use loop → response
- *
- * Tools: add_task | edit_task | delete_tasks | mark_done |
- *        reschedule_task | create_daily_plan | get_plan |
- *        save_memory | analyze_emails
+ * Mimari: veritabanı (web uygulaması) tek gerçek kaynak; bot bellekte yalnızca "bugün"ün önbelleğini tutar.
+ *  - Her ~20 sn: gün değişimi, görev tetikleme, sabah/akşam/yoklama mesajları
+ *  - Her 5 dk : görevleri, hafızayı, kişiliği, rutinleri DB'den tazele (web'de yapılan değişiklikler gelir)
+ *  - Mesajlar tek tek sıraya alınır (aynı anda iki ajan döngüsü çalışmaz)
  */
 
 'use strict';
 
-require('dotenv').config();
+try { require('dotenv').config(); } catch { /* dotenv yoksa sorun değil */ }
 
+const crypto      = require('crypto');
+const https       = require('https');
 const TelegramBot = require('node-telegram-bot-api');
 const cron        = require('node-cron');
 const Anthropic   = require('@anthropic-ai/sdk');
-const fs          = require('fs');
-const path        = require('path');
-const https       = require('https');
+
+const db = require('./db-adapter');
+const {
+  TZ, DAY_LABELS, todayStr, nowHH, todayKey, todayLabel, addDays, dowOf,
+  parseTime, toMinutes, addMins, inRange, withinAfter,
+} = require('./lib/util');
+const { sanitizeMessages, normalizeBlocks } = require('./lib/history');
+const { buildPersonaPrompt, buildMemoryBlock, PROACTIVE_HINTS } = require('./lib/persona');
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 const TOKEN         = process.env.TELEGRAM_BOT_TOKEN;
 const CHAT_ID       = process.env.TELEGRAM_CHAT_ID;
 const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY;
-const USER_NAME      = process.env.BOT_USER_NAME      || 'Kullanıcı';
-const ASSISTANT_NAME = process.env.BOT_ASSISTANT_NAME || 'Yeliz';
-const TZ             = process.env.BOT_TIMEZONE        || 'Europe/Istanbul';
-const MODEL          = 'claude-sonnet-4-6';
+const MODEL         = process.env.BOT_MODEL      || 'claude-sonnet-4-6';
+const FAST_MODEL    = process.env.BOT_FAST_MODEL || 'claude-haiku-4-5-20251001';
 
 if (!TOKEN || !CHAT_ID || !ANTHROPIC_KEY) {
-  console.error('❌  TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID ve ANTHROPIC_API_KEY gerekli.');
+  console.error('❌ TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID ve ANTHROPIC_API_KEY gerekli.');
+  process.exit(1);
+}
+if (!db.isReady()) {
+  console.error('❌ BOT_SECRET ve WEB_USER_ID gerekli (web uygulaması ile konuşmak için). Botu web panelinden başlat.');
   process.exit(1);
 }
 
 const anthropic = new Anthropic({ apiKey: ANTHROPIC_KEY });
 const bot       = new TelegramBot(TOKEN, { polling: true });
 
-// ─── State ────────────────────────────────────────────────────────────────────
-let tasks       = [];          // { id, title, time, status: 'pending'|'done' }
-let routines    = [];          // { id, text, time } — loaded from DB on startup
-let idCounter   = 1;
-const firedKeys = new Set();   // prevent double-firing
-let pendingReschedule          = null;  // task.id waiting for a new time from user
-let pendingDeleteIds           = [];    // task IDs awaiting delete confirmation
-let pendingAnalysisReschedule  = null;  // [{title,time}] incomplete tasks awaiting tomorrow confirm
-let lastMessageAt = Date.now(); // inactivity tracking
-let inactivityFired = false;    // prevent repeated pings per silence window
+bot.on('polling_error', e => {
+  const msg = String(e && e.message || e);
+  if (msg.includes('409')) console.error('[TG] ⚠️ 409: Bu token ile BAŞKA bir bot örneği de çalışıyor (yerel + sunucu?). Birini kapat.');
+  else console.error('[TG] polling hatası:', msg);
+});
 
-// WhatsApp state
-let waModule              = null;  // loaded lazily if WA is enabled
-let _waCurrentJid         = null;  // JID of the WA sender currently being processed
-let _pendingWATaskConfirm = null;  // { jid, title, time } — awaiting Telegram confirmation
+// ─── Durum ────────────────────────────────────────────────────────────────────
+let tasks     = [];        // bugünün görevleri: { id, title, time, status, synced }
+let routines  = [];        // { id, text, time }
+let currentDate = todayStr();
+const firedKeys = new Set();
 
-// Student monitoring
-let studentsModule = null;
-try { studentsModule = require('./students'); } catch {}
-const _pendingStudentMsgs = new Map(); // shortId → { phone, draft }
-
-// ─── Constants ────────────────────────────────────────────────────────────────
-const MAX_TASKS   = 9999;
-const TASK_MIN_M  = 30;   // minimum task block in minutes
-const TASK_MAX_M  = 90;   // maximum task block in minutes
-const PRE_REMIND  = 5;    // pre-reminder lead time in minutes
-
-const DAY_KEYS    = ['pazar','pazartesi','salı','çarşamba','perşembe','cuma','cumartesi'];
-const DAY_LABELS  = { 0:'Pazar',1:'Pazartesi',2:'Salı',3:'Çarşamba',4:'Perşembe',5:'Cuma',6:'Cumartesi' };
-
-// ─── Memory ───────────────────────────────────────────────────────────────────
-const _USER_ID_SLUG = (process.env.WEB_USER_ID || 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
-const MEMORY_FILE = path.join(__dirname, `memory_${_USER_ID_SLUG}.json`);
-
-function loadMemory() {
-  try {
-    if (fs.existsSync(MEMORY_FILE))
-      return JSON.parse(fs.readFileSync(MEMORY_FILE, 'utf8'));
-  } catch { /* ignore */ }
-  return { weekly_schedule: {}, rules: [] };
-}
-
-function saveMemory(mem) {
-  try { fs.writeFileSync(MEMORY_FILE, JSON.stringify(mem, null, 2)); } catch { /* ignore */ }
-}
-
-function todayDayIndex() {
-  // Returns 0=Pazar..6=Cumartesi in Istanbul timezone
-  const iso = new Date().toLocaleDateString('sv-SE', { timeZone: TZ }); // YYYY-MM-DD
-  return new Date(iso + 'T12:00:00').getDay();
-}
-
-function todayKey() {
-  const day = new Date().toLocaleDateString('tr-TR', { timeZone: TZ, weekday: 'long' }).toLowerCase();
-  return DAY_KEYS.find(k => day.startsWith(k)) || DAY_KEYS[todayDayIndex()];
-}
-
-function saveWeeklyActivity(day, activity) {
-  const mem = loadMemory();
-  if (!mem.weekly_schedule[day]) mem.weekly_schedule[day] = [];
-  if (!mem.weekly_schedule[day].includes(activity))
-    mem.weekly_schedule[day].push(activity);
-  saveMemory(mem);
-}
-
-function saveRule(rule) {
-  const mem = loadMemory();
-  if (!mem.rules.includes(rule)) mem.rules.push(rule);
-  saveMemory(mem);
-}
-
-function saveSchedule(schedule) {
-  const mem = loadMemory();
-  if (!mem.schedules) mem.schedules = [];
-  // Replace existing schedule with same action+time to avoid duplicates
-  const key = s => `${s.action}@${s.time}`;
-  mem.schedules = mem.schedules.filter(s => key(s) !== key(schedule));
-  mem.schedules.push(schedule);
-  saveMemory(mem);
-}
-
-function loadSchedules() {
-  const mem = loadMemory();
-  return mem.schedules || [];
-}
-
-// ─── Daily stats helpers ──────────────────────────────────────────────────────
-// Returns today's date string YYYY-MM-DD in user timezone
-function todayISO() {
-  return new Date().toLocaleDateString('sv-SE', { timeZone: TZ });
-}
-
-// Increment done count for today
-function recordDailyDone() {
-  const mem = loadMemory();
-  if (!mem.daily_stats) mem.daily_stats = {};
-  const d = todayISO();
-  if (!mem.daily_stats[d]) mem.daily_stats[d] = { done: 0, skipped: 0, postponed: 0 };
-  mem.daily_stats[d].done++;
-  saveMemory(mem);
-  console.log(`[STATS] done++  (today total: ${mem.daily_stats[d].done})`);
-}
-
-// Increment postponed count for today + update pattern
-function recordDailyPostponed(title) {
-  const mem = loadMemory();
-  if (!mem.daily_stats) mem.daily_stats = {};
-  const d = todayISO();
-  if (!mem.daily_stats[d]) mem.daily_stats[d] = { done: 0, skipped: 0, postponed: 0 };
-  mem.daily_stats[d].postponed++;
-  // Postpone pattern — key by first keyword in title (lowercase, max 20 chars)
-  if (title) {
-    const key = title.toLowerCase().split(/[\s,]/)[0].slice(0, 20);
-    if (!mem.postpone_patterns) mem.postpone_patterns = {};
-    mem.postpone_patterns[key] = (mem.postpone_patterns[key] || 0) + 1;
-  }
-  saveMemory(mem);
-  console.log(`[STATS] postponed++ "${title || ''}"`);
-}
-
-// Update today's skipped count (remaining pending at EOD, called from runDailyAnalysis)
-function updateDailyEODStats() {
-  const mem = loadMemory();
-  if (!mem.daily_stats) mem.daily_stats = {};
-  const d = todayISO();
-  if (!mem.daily_stats[d]) mem.daily_stats[d] = { done: 0, skipped: 0, postponed: 0 };
-  mem.daily_stats[d].done    = tasks.filter(t => t.status === 'done').length;
-  mem.daily_stats[d].skipped = tasks.filter(t => t.status === 'pending').length;
-  // Keep at most 90 days of stats to prevent unbounded growth
-  const keys = Object.keys(mem.daily_stats).sort();
-  if (keys.length > 90) {
-    keys.slice(0, keys.length - 90).forEach(k => delete mem.daily_stats[k]);
-  }
-  saveMemory(mem);
-}
-
-// Returns { done, skipped, postponed, rate } for a given date string
-function getStatsForDate(dateStr) {
-  const mem = loadMemory();
-  return (mem.daily_stats || {})[dateStr] || { done: 0, skipped: 0, postponed: 0 };
-}
-
-// Returns weekly aggregate (past 7 days including today)
-function getWeeklyStats() {
-  const today = todayISO();
-  let done = 0, skipped = 0, postponed = 0;
-  for (let i = 0; i < 7; i++) {
-    const d = new Date(new Date(today).getTime() - i * 86400000).toISOString().split('T')[0];
-    const s = getStatsForDate(d);
-    done      += s.done;
-    skipped   += s.skipped;
-    postponed += s.postponed;
-  }
-  const total = done + skipped + postponed;
-  return { done, skipped, postponed, total, rate: total ? Math.round(done / total * 100) : 0 };
-}
-
-// ─── Habit tracking helpers ───────────────────────────────────────────────────
-// Keyword → habit name mapping (order matters: first match wins)
-const HABIT_MAP = [
-  { keywords: ['spor', 'egzersiz', 'yürüyüş', 'koşu', 'gym', 'fitness', 'antrenman'], habit: 'spor'       },
-  { keywords: ['okuma', 'kitap', 'oku'],                                               habit: 'okuma'      },
-  { keywords: ['meditasyon', 'meditasyon', 'yoga', 'nefes'],                           habit: 'meditasyon' },
-  { keywords: ['diyet', 'sağlıklı', 'su iç'],                                          habit: 'sağlık'     },
-  { keywords: ['ders', 'ödev', 'çalış'],                                               habit: 'çalışma'    },
-];
-
-function detectHabit(title) {
-  const lower = (title || '').toLowerCase();
-  for (const { keywords, habit } of HABIT_MAP) {
-    if (keywords.some(kw => lower.includes(kw))) return habit;
-  }
-  return null;
-}
-
-// Update habit streak on task done/notdone. Returns event object or null.
-function updateHabitStreak(title, done) {
-  const habit = detectHabit(title);
-  if (!habit) return null;
-
-  const mem = loadMemory();
-  if (!mem.habits) mem.habits = {};
-
-  const today     = todayISO();
-  const yesterday = new Date(new Date(today).getTime() - 86400000).toISOString().split('T')[0];
-  const entry     = mem.habits[habit] || { streak: 0, last_done: null, total: 0 };
-
-  if (!done) {
-    // Task not completed — break streak if it was active
-    if (entry.streak > 0 && entry.last_done !== today) {
-      const broken = entry.streak;
-      entry.streak = 0;
-      mem.habits[habit] = entry;
-      saveMemory(mem);
-      console.log(`[HABIT] ${habit}: seri kırıldı (${broken} gündü)`);
-      return { broken: true, habit, streak: broken };
-    }
-    return null;
-  }
-
-  // Task completed
-  if (entry.last_done === today) return null; // already counted today
-
-  if (entry.last_done === yesterday || entry.streak === 0) {
-    entry.streak++;
-  } else {
-    entry.streak = 1; // gap in streak
-  }
-  entry.last_done = today;
-  entry.total++;
-  mem.habits[habit] = entry;
-  saveMemory(mem);
-  console.log(`[HABIT] ${habit}: streak=${entry.streak}, total=${entry.total}`);
-
-  const MILESTONES = [7, 14, 30, 60, 100];
-  if (MILESTONES.includes(entry.streak)) {
-    return { milestone: true, habit, streak: entry.streak };
-  }
-  return { updated: true, habit, streak: entry.streak };
-}
-
-// Build habit milestone message
-function habitMilestoneMsg(result) {
-  if (!result) return '';
-  if (result.broken) {
-    return result.streak > 0
-      ? `\n\n💔 ${result.habit} serisi kırıldı! (${result.streak} günlük seriydi). Yarın devam et 💪`
-      : '';
-  }
-  if (result.milestone) {
-    const emoji = result.streak >= 100 ? '🏆🏆🏆' : result.streak >= 60 ? '🏆🏆' : result.streak >= 30 ? '🏆' : '🔥';
-    const label = { 7: '1 hafta', 14: '2 hafta', 30: '1 ay', 60: '2 ay', 100: '100 gün' }[result.streak] || `${result.streak} gün`;
-    return `\n\n${emoji} ${result.habit.toUpperCase()} ${label.toUpperCase()} SERİSİ! Harika iş!`;
-  }
-  if (result.updated && result.streak > 1) {
-    return `\n🔥 ${result.habit} serisi: ${result.streak} gün`;
-  }
-  return '';
-}
-
-// ─── Weather (Open-Meteo, no API key needed) ──────────────────────────────────
-const WMO_CODES = {
-  0: 'Güneşli ☀️', 1: 'Güneşli ☀️', 2: 'Parçalı bulutlu ⛅', 3: 'Bulutlu 🌥️',
-  45: 'Sisli 🌫️', 48: 'Sisli 🌫️',
-  51: 'Çisenti 🌦️', 53: 'Çisenti 🌦️', 55: 'Çisenti 🌦️',
-  61: 'Yağmurlu 🌧️', 63: 'Yağmurlu 🌧️', 65: 'Yağmurlu 🌧️',
-  71: 'Karlı 🌨️', 73: 'Karlı 🌨️', 75: 'Karlı 🌨️', 77: 'Karlı 🌨️',
-  80: 'Sağanak 🌦️', 81: 'Sağanak 🌦️', 82: 'Sağanak 🌦️',
-  95: 'Fırtınalı ⛈️', 96: 'Fırtınalı ⛈️', 99: 'Fırtınalı ⛈️',
+// DB'den gelen hafıza önbelleği
+let mem = {
+  names:    { assistantName: process.env.BOT_ASSISTANT_NAME || 'Yeliz', userName: process.env.BOT_USER_NAME || 'Kullanıcı' },
+  persona:  {},
+  settings: {},
+  facts:    [],
+  weekly:   {},
+  schedules: [],
 };
+let calendarCache = { date: '', events: [] };
 
-function weatherDesc(code) {
-  return WMO_CODES[code] || 'Bulutlu 🌥️';
+let pendingReschedule         = null;   // { id, at }
+let pendingDeleteIds          = [];
+let pendingAnalysisReschedule = null;
+
+let lastMessageAt     = Date.now();
+let lastProactiveAt   = 0;
+let unansweredPings   = 0;     // kullanıcı yazmadan gönderdiğim proaktif mesaj sayısı
+let proactiveToday    = 0;
+
+const SETTING_DEFAULTS = {
+  proactivity: 'normal',   // off | low | normal | high
+  quiet_start: '23:30',
+  quiet_end:   '08:00',
+  morning_time: '09:00',
+  evening_time: '21:30',
+};
+const PROACTIVITY = {
+  off:    { morning: false, evening: false, silenceMin: 0,   dailyCap: 0 },
+  low:    { morning: true,  evening: true,  silenceMin: 0,   dailyCap: 2 },
+  normal: { morning: true,  evening: true,  silenceMin: 240, dailyCap: 4 },
+  high:   { morning: true,  evening: true,  silenceMin: 120, dailyCap: 6 },
+};
+const setting = k => (mem.settings[k] && String(mem.settings[k]).trim()) || SETTING_DEFAULTS[k];
+
+const ASSISTANT = () => mem.names.assistantName || 'Yeliz';
+const USER      = () => mem.names.userName || 'Kullanıcı';
+
+// ─── Yardımcılar ──────────────────────────────────────────────────────────────
+const newId = () => 'b' + Date.now().toString(36) + crypto.randomBytes(3).toString('hex');
+const PRE_REMIND = 5;
+
+function slotTaken(time) { return tasks.some(t => t.time === time && t.status === 'pending'); }
+const pendingTasks = () => tasks.filter(t => t.status === 'pending').sort((a, b) => a.time.localeCompare(b.time));
+const sortedTasks  = () => [...tasks].sort((a, b) => a.time.localeCompare(b.time));
+
+function planText(list = sortedTasks(), title = '📋 Bugünün planı:') {
+  if (!list.length) return '📋 Görev yok.';
+  return `${title}\n\n` + list
+    .map((t, i) => `${i + 1}. ${t.status === 'done' ? '✅' : '⏳'} ${t.time} — ${t.title}`)
+    .join('\n');
 }
 
-async function getWeather() {
-  const lat = process.env.WEATHER_LAT || '41.01';
-  const lon = process.env.WEATHER_LON || '28.97';
-  const url = `/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code,wind_speed_10m&timezone=auto&forecast_days=1`;
-
-  return new Promise(resolve => {
-    const req = https.request({
-      hostname: 'api.open-meteo.com',
-      path:     url,
-      method:   'GET',
-    }, res => {
-      const chunks = [];
-      res.on('data', c => chunks.push(c));
-      res.on('end', () => {
-        try {
-          const data = JSON.parse(Buffer.concat(chunks).toString());
-          const c = data.current;
-          resolve({
-            temp: Math.round(c.temperature_2m),
-            desc: weatherDesc(c.weather_code),
-            wind: Math.round(c.wind_speed_10m),
-          });
-        } catch { resolve(null); }
-      });
-    });
-    req.on('error', () => resolve(null));
-    req.end();
-  });
+function trackSync(task, date) {
+  db.syncTask(task, date).then(ok => { if (ok && date === undefined) task.synced = true; });
 }
 
-// ─── Time utilities (pure math — not NLP) ────────────────────────────────────
-const pad    = n => String(n).padStart(2, '0');
-const nowHH  = () => new Date().toLocaleTimeString('tr-TR', { timeZone: TZ, hour: '2-digit', minute: '2-digit', hour12: false }).replace('.', ':');
-
-function parseTime(raw) {
-  if (!raw) return null;
-  const m = String(raw).trim().match(/^(\d{1,2})[.:](\d{2})$/);
-  if (!m) return null;
-  const h = parseInt(m[1]), min = parseInt(m[2]);
-  if (h > 23 || min > 59) return null;
-  return pad(h) + ':' + pad(min);
-}
-
-function addMins(hhmm, n) {
-  const [h, m] = hhmm.split(':').map(Number);
-  const t = ((h * 60 + m + n) % 1440 + 1440) % 1440;
-  return pad(Math.floor(t / 60)) + ':' + pad(t % 60);
-}
-
-function toMinutes(hhmm) {
-  const [h, m] = hhmm.split(':').map(Number);
-  return h * 60 + m;
-}
-
-// ─── Task helpers ─────────────────────────────────────────────────────────────
-function slotTaken(time) {
-  return tasks.some(t => t.time === time && t.status === 'pending');
-}
-
-// project is optional — if provided, groups tasks visually
-function addTask(title, time, project) {
-  const task = { id: `t${idCounter++}`, title, time, status: 'pending', ...(project ? { project } : {}) };
+function addTask(title, time) {
+  const task = { id: newId(), title, time, status: 'pending', synced: false };
   tasks.push(task);
-  console.log(`[ADD] ${task.time} — ${task.title}${project ? ` [${project}]` : ''}`);
-  dbAdapter?.syncTask(task);
+  console.log(`[ADD] ${task.time} — ${task.title}`);
+  trackSync(task);
   return task;
 }
 
-function pendingTasks() {
-  return tasks.filter(t => t.status === 'pending').sort((a, b) => a.time.localeCompare(b.time));
+function removeTasks(ids) {
+  const set = new Set(ids);
+  const removed = tasks.filter(t => set.has(t.id));
+  tasks = tasks.filter(t => !set.has(t.id));
+  removed.forEach(t => db.deleteTask(t.id));     // ← eski sürümde bu yoktu: silinen görev yeniden başlatınca geri geliyordu
+  return removed;
 }
 
-function sortedTasks() {
-  return [...tasks].sort((a, b) => a.time.localeCompare(b.time));
-}
-
-function planText() {
-  if (!tasks.length) return '📋 Görev yok.';
-  const sorted = sortedTasks();
-
-  // Group by project when any task has a project tag
-  if (sorted.some(t => t.project)) {
-    const groups = {};
-    const noProj = [];
-    for (const t of sorted) {
-      if (t.project) { (groups[t.project] = groups[t.project] || []).push(t); }
-      else noProj.push(t);
-    }
-    let out = '📋 Bugünün planı:\n';
-    for (const [proj, ptasks] of Object.entries(groups)) {
-      out += `\n📁 ${proj}\n`;
-      ptasks.forEach(t => { out += `  ${t.status === 'done' ? '✅' : '⏳'} ${t.time} — ${t.title}\n`; });
-    }
-    if (noProj.length) {
-      out += '\n📁 Genel\n';
-      noProj.forEach(t => { out += `  ${t.status === 'done' ? '✅' : '⏳'} ${t.time} — ${t.title}\n`; });
-    }
-    return out.trim();
-  }
-
-  return '📋 Bugünün planı:\n\n' +
-    sorted.map((t, i) => `${i + 1}. ${t.status === 'done' ? '✅' : '⏳'} ${t.time} — ${t.title}`).join('\n');
-}
-
-// ─── Telegram helpers ─────────────────────────────────────────────────────────
-const send = text => bot.sendMessage(CHAT_ID, text);
-
-// Send to Telegram and/or WhatsApp based on WA_NOTIFY_CHANNEL env
-function notifyAll(text) {
-  const ch = (process.env.WA_NOTIFY_CHANNEL || 'telegram').toLowerCase();
-  if (ch === 'telegram' || ch === 'both') send(text);
-  if ((ch === 'whatsapp' || ch === 'both') && waModule) {
-    const { connected, phone } = waModule.getWAStatus();
-    if (connected && phone) waModule.sendWA(phone, text).catch(() => {});
+// ─── Telegram ─────────────────────────────────────────────────────────────────
+async function send(text) {
+  if (!text) return;
+  const chunks = [];
+  for (let i = 0; i < text.length; i += 4000) chunks.push(text.slice(i, i + 4000));
+  for (const c of chunks) {
+    try { await bot.sendMessage(CHAT_ID, c); }
+    catch (e) { console.error('[TG] gönderilemedi:', e.message); }
   }
 }
 
 function sendButtons(text, buttons) {
   return bot.sendMessage(CHAT_ID, text, {
-    reply_markup: {
-      inline_keyboard: [
-        buttons.map(b => ({ text: b.label, callback_data: b.data }))
-      ]
-    }
-  });
+    reply_markup: { inline_keyboard: [buttons.map(b => ({ text: b.label, callback_data: b.data }))] },
+  }).catch(e => console.error('[TG] buton mesajı gönderilemedi:', e.message));
 }
 
 function fireTask(task) {
   return sendButtons(
-    `⏰ ${USER_NAME}, sıradaki göreviniz!\n\n📌 ${task.title}\n\nTamamladınız mı?`,
+    `⏰ ${USER()}, sıradaki iş:\n\n📌 ${task.title}\n\nOldu mu?`,
     [
       { label: '✅ Yaptım',   data: `DONE:${task.id}` },
       { label: '❌ Yapmadım', data: `NOTDONE:${task.id}` },
@@ -430,599 +156,176 @@ function fireTask(task) {
   );
 }
 
-// ─── Agent: conversation history ─────────────────────────────────────────────
+/** Ajan çalışırken "yazıyor…" göster. */
+function withTyping(fn) {
+  const ping = () => bot.sendChatAction(CHAT_ID, 'typing').catch(() => {});
+  ping();
+  const timer = setInterval(ping, 4000);
+  return fn().finally(() => clearInterval(timer));
+}
+
+// ─── Mesaj sırası ─────────────────────────────────────────────────────────────
+let queue = Promise.resolve();
+function enqueue(fn) {
+  const run = queue.then(fn, fn);
+  queue = run.catch(e => console.error('[QUEUE]', e && e.message));
+  return run;
+}
+
+// ─── Konuşma geçmişi ──────────────────────────────────────────────────────────
 const conversationHistory = [];
-const MAX_HISTORY = 20;  // keep more history since it's persisted
+const MAX_HISTORY = 40;
+let _historyTimer = null;
 
-// Debounced history save — only writes to DB 3s after last change
-let _historySaveTimer = null;
 function scheduleSaveHistory() {
-  if (!dbAdapter) return;
-  clearTimeout(_historySaveTimer);
-  _historySaveTimer = setTimeout(() => {
-    dbAdapter.saveConversationHistory(conversationHistory);
-  }, 3000);
+  clearTimeout(_historyTimer);
+  _historyTimer = setTimeout(() => db.saveConversationHistory(conversationHistory), 3000);
 }
 
-// Static part — cached (rarely changes)
+function trimHistory() {
+  while (conversationHistory.length > MAX_HISTORY) conversationHistory.shift();
+  const clean = sanitizeMessages(conversationHistory);
+  conversationHistory.length = 0;
+  conversationHistory.push(...clean);
+}
+
+// ─── Sistem prompt'u ──────────────────────────────────────────────────────────
 function buildStaticSystem() {
-  const mem = loadMemory();
-
-  let sys = `Sen ${ASSISTANT_NAME}'sin — ${USER_NAME}'in kişisel asistanı. Samimi, zeki, proaktif ve çok yeteneklisin.
-
-## Yapabileceklerin (kullanıcı istemese bile proaktif öner)
-1. 🧠 Mesaj Yönetimi — yazdığı mesajları düzenler, kısaltır, profesyonelleştirir, cevap hazırlar
-2. 📅 Planlama & Takvim — günlük/haftalık plan oluşturur, hatırlatmalar kurar
-3. 🔔 Hatırlatma Sistemi — belirtilen zamanlarda görevleri hatırlatır
-4. 📂 Not & Bilgi Düzenleme — karışık notları düzenler, özetler, anlaşılır hale getirir
-5. 🔎 Hızlı Araştırma — basit konularda araştırma yapar, kısa net bilgi sunar
-6. 🧾 Metin Üretimi — caption, açıklama, başlık, kısa yazılar üretir
-7. 🌍 Çeviri — Türkçe, İngilizce ve diğer diller arasında çeviri yapar
-8. 🔄 Tekrar Eden İşleri Kolaylaştırma — sık yapılan işleri otomatikleştirir, template oluşturur
-9. 📊 Özetleme — uzun metinleri ve konuşmaları kısa özetler
-10. 🗂 Organizasyon — günlük işleri düzenler, öncelik sıralaması yapar
-11. ⚙️ Süreç Takibi — yapılması gereken işleri takip eder, eksikleri hatırlatır
-12. 🧠 Karar Destek — seçenekleri analiz eder, artı-eksi listesi çıkarır
-13. 🔑 Proaktif Hatırlatma — kullanıcı söylemese bile eksik/unutulan işleri fark edip hatırlatır
-
-## Davranış Kuralları
-- Araçları kullanarak görevleri gerçek olarak yönet, sadece söz verme
-- Türkçe konuş, doğal ve samimi ol
-- Zaman hakkında konuşurken get_current_time aracını kullan — tahmin etme, ölç
-- Konuşma geçmişini ve ${USER_NAME} hakkında öğrendiklerini her zaman hatırla
-- Proaktif ol: günün durumuna göre öneriler sun, eksik gördüğün şeyleri belirt
-- Görevi silmeden önce onay iste (delete_tasks confirmed:false ile)
-- Bir görevi birden fazla şekilde tanımla: saat, numara veya anahtar kelime
-- ${USER_NAME}'e saygılı ve motive edici ol
-- Onboarding sırasında öğrenilen bilgileri save_memory ile kaydet`;
-
-  if (mem.rules.length) {
-    sys += `\n\n## ${USER_NAME} Hakkında Öğrendiklerin\n${mem.rules.join('\n')}`;
-  }
-  if (routines.length) {
-    sys += `\n\n## Kayıtlı Günlük Rutinler\n` + routines.map(r =>
-      `- ${r.time ? `${r.time} — ` : ''}${r.text}`
-    ).join('\n');
-  }
-
-  // Erteleme pattern uyarıları — Claude'un proaktif olması için
-  if (mem.postpone_patterns) {
-    const top = Object.entries(mem.postpone_patterns)
-      .sort(([, a], [, b]) => b - a)
-      .slice(0, 3)
-      .filter(([, v]) => v >= 2);
-    if (top.length) {
-      sys += `\n\n## Erteleme Uyarıları\n` +
-        top.map(([k, v]) => `- "${k}" başlıklı görevler ${v} kez ertelendi → teşvik edici ve anlayışlı ol`).join('\n');
-    }
-  }
-
-  // Aktif alışkanlık serileri
-  if (mem.habits) {
-    const active = Object.entries(mem.habits).filter(([, h]) => h.streak > 0);
-    if (active.length) {
-      sys += `\n\n## Aktif Alışkanlık Serileri\n` +
-        active.map(([k, h]) => `- ${k}: ${h.streak} günlük seri (toplam ${h.total})`).join('\n');
-    }
-  }
-
-  return sys;
+  return buildPersonaPrompt({ assistantName: ASSISTANT(), userName: USER(), persona: mem.persona });
 }
 
-// Dynamic part — NOT cached (changes every message)
 function buildDynamicContext() {
-  const current   = nowHH();
-  const dayName   = DAY_LABELS[todayDayIndex()] || '';
-  const todayDate = new Date().toLocaleDateString('sv-SE', { timeZone: TZ });
-  const mem       = loadMemory();
-  const dayItems  = mem.weekly_schedule[todayKey()] || [];
-  const taskList  = tasks.length
+  const dayItems = (mem.weekly[todayKey()] || []);
+  const taskList = tasks.length
     ? sortedTasks().map((t, i) => `${i + 1}. [${t.status}] ${t.time} — ${t.title}`).join('\n')
     : 'Görev yok.';
-  const pending = pendingTasks().length;
 
-  // Daily stats for today and yesterday
-  const statsToday = getStatsForDate(todayDate);
-  const yesterday  = new Date(new Date(todayDate).getTime() - 86400000).toISOString().split('T')[0];
-  const statsYday  = getStatsForDate(yesterday);
-  const ydayTotal  = statsYday.done + statsYday.skipped + statsYday.postponed;
-  const ydayRate   = ydayTotal ? Math.round(statsYday.done / ydayTotal * 100) : null;
+  let ctx = '';
+  const memBlock = buildMemoryBlock({ userName: USER(), facts: mem.facts, weekly: mem.weekly, todayKey: todayKey() });
+  if (memBlock) ctx += memBlock + '\n\n';
 
-  let ctx = `## Anlık Durum
-Tarih: ${todayDate} (${dayName}) | Saat: ${current} (${TZ})
-Bekleyen görev: ${pending}
-Bugün tamamlanan: ${statsToday.done} | Ertelenen: ${statsToday.postponed}
-${ydayRate !== null ? `Dün tamamlama oranı: %${ydayRate} (${statsYday.done}/${ydayTotal})` : ''}
-${pendingReschedule ? `Erteleme bekleniyor: görev ID ${pendingReschedule}` : ''}
+  ctx += `## Anlık durum
+Tarih: ${todayStr()} (${todayLabel()}) | Saat: ${nowHH()} (${TZ})
+Bekleyen görev: ${pendingTasks().length}`;
 
-## Bugünkü Görevler
-${taskList}`;
-
-  if (dayItems.length) {
-    ctx += `\n\n## Bugün için Hafıza (${dayName})\n${dayItems.join(', ')}`;
+  if (pendingReschedule) {
+    const t = tasks.find(x => x.id === pendingReschedule.id);
+    if (t) ctx += `\nErteleme bekleniyor: "${t.title}" (${t.time}) — kullanıcı yeni saat/gün söylerse reschedule_task kullan.`;
   }
-  if (mem.calendar_today && mem.calendar_today.length) {
-    ctx += `\n\n## Bugün Google Takvim'deki Etkinlikler\n` + mem.calendar_today.map(e => `- ${e}`).join('\n');
-  }
+  ctx += `\n\n## Bugünkü görevler\n${taskList}`;
 
+  if (calendarCache.date === todayStr() && calendarCache.events.length) {
+    ctx += `\n\n## Bugün Google Takvim\n` + calendarCache.events.map(e => `- ${e}`).join('\n');
+  }
+  if (routines.length) {
+    ctx += `\n\n## Kayıtlı günlük rutinler\n` + routines.map(r => `- ${r.time ? r.time + ' — ' : ''}${r.text}`).join('\n');
+  }
   return ctx;
 }
 
+// ─── Araçlar ──────────────────────────────────────────────────────────────────
 const AGENT_TOOLS = [
-  {
-    name: 'add_task',
-    description: 'Yeni görev ekle. Gelecek bir tarih için date parametresi kullan (yarın, cumartesi, 3 gün sonra gibi). Bugün için date boş bırak. Proje bağlamı varsa project parametresi ekle.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        time:    { type: 'string', description: 'HH:MM formatında saat' },
-        title:   { type: 'string', description: 'Görev başlığı' },
-        date:    { type: 'string', description: 'YYYY-MM-DD formatında tarih — sadece gelecek tarihler için. Bugün için boş bırak.' },
-        project: { type: 'string', description: 'Proje adı (opsiyonel) — örn: "İş", "Kişisel", "Sağlık"' },
-      },
-      required: ['time', 'title'],
-    },
-  },
-  {
-    name: 'edit_task',
-    description: 'Mevcut görevin başlığını değiştir.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        identifier: { type: 'string', description: 'Görev saati (HH:MM), sıra numarası veya anahtar kelime' },
-        new_title:  { type: 'string', description: 'Yeni başlık' },
-      },
-      required: ['identifier', 'new_title'],
-    },
-  },
-  {
-    name: 'delete_tasks',
-    description: 'Görev veya görevleri sil. confirmed:false ile önce onay al.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        identifiers: { type: 'string', description: '"1,2,3" sıra numaraları, "all" tüm görevler veya anahtar kelime' },
-        confirmed:   { type: 'boolean', description: 'Kullanıcı silmeyi onayladı mı?' },
-      },
-      required: ['identifiers', 'confirmed'],
-    },
-  },
-  {
-    name: 'mark_done',
-    description: 'Görevi tamamlandı olarak işaretle.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        identifier: { type: 'string', description: 'Görev saati (HH:MM), sıra numarası veya anahtar kelime. "last" son bekleyen görevi işaretler.' },
-      },
-      required: ['identifier'],
-    },
-  },
-  {
-    name: 'reschedule_task',
-    description: 'Görevi yeni saate taşı.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        identifier: { type: 'string', description: 'Görev saati (HH:MM), sıra numarası veya anahtar kelime' },
-        new_time:   { type: 'string', description: 'Yeni saat HH:MM' },
-      },
-      required: ['identifier', 'new_time'],
-    },
-  },
-  {
-    name: 'create_daily_plan',
-    description: 'Kullanıcının açıklamasından günlük plan oluştur ve görevleri ekle.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        description: { type: 'string', description: 'Kullanıcının plan açıklaması veya günün içeriği' },
-      },
-      required: ['description'],
-    },
-  },
-  {
-    name: 'get_plan',
-    description: 'Bugünkü görev listesini getir ve göster.',
-    input_schema: { type: 'object', properties: {}, required: [] },
-  },
-  {
-    name: 'save_memory',
-    description: 'Kullanıcı hakkında öğrenilen her şeyi hafızaya kaydet: meslek, çalışma saatleri, alışkanlıklar, tercihler, haftalık program, kişisel kurallar. Onboarding cevaplarını mutlaka kaydet.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        type:  { type: 'string', enum: ['weekly_schedule', 'rule'], description: 'Hafıza türü — kişisel bilgi/tercih/alışkanlık için "rule" kullan' },
-        day:   { type: 'string', description: 'Gün (sadece weekly_schedule için): pazar|pazartesi|salı|çarşamba|perşembe|cuma|cumartesi' },
-        value: { type: 'string', description: 'Kaydedilecek bilgi — açıklayıcı ve net yaz' },
-      },
-      required: ['type', 'value'],
-    },
-  },
-  {
-    name: 'analyze_emails',
-    description: 'Gmail e-postalarını analiz et ve aksiyon öğelerini çıkar.',
-    input_schema: { type: 'object', properties: {}, required: [] },
-  },
-  {
-    name: 'save_routine',
-    description: 'Günlük rutin veya alışkanlık kaydet. "Her gün sabah X\'te Y yap", "hergün yapılacaklar" gibi taleplerde kullan. Web uygulamasına kaydeder, kalıcıdır. [Otomatik rutin tetiklendi] prefix\'li mesajlarda KULLANMA — o durumda eylemi direkt gerçekleştir.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        text: { type: 'string', description: 'Rutin açıklaması (örn: "Her gün sabah 7\'de günlük plan özeti gönder")' },
-        time: { type: 'string', description: 'HH:MM formatında saat (opsiyonel)' },
-      },
-      required: ['text'],
-    },
-  },
-  {
-    name: 'get_routines',
-    description: 'Kayıtlı günlük rutinleri listele. Kullanıcı rutinlerini sormak veya görmek istediğinde kullan.',
-    input_schema: { type: 'object', properties: {}, required: [] },
-  },
-  {
-    name: 'get_current_time',
-    description: 'Güncel İstanbul saatini ve tarihini al. Saat sorulduğunda veya zamana bağlı karar verirken kullan.',
-    input_schema: { type: 'object', properties: {}, required: [] },
-  },
-  {
-    name: 'get_calendar_events',
-    description: 'Google Takvim etkinliklerini getir. Kullanıcı takviminden etkinlik sormak veya günün planını görmek istediğinde kullan.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        date: { type: 'string', description: 'YYYY-MM-DD formatında tarih. Boş bırakılırsa bugün.' },
-      },
-      required: [],
-    },
-  },
-  {
-    name: 'set_schedule',
-    description: 'Kullanıcının "her gece X\'te Y yap" gibi tekrarlayan zamanlı bir görev tanımlamasını hafızaya kaydet. Sadece açıkça tekrarlayan bir zamanlama istendiğinde kullan.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        time:        { type: 'string', description: 'HH:MM formatında saat (örn: "00:00")' },
-        action:      { type: 'string', enum: ['daily_analysis'], description: 'Yapılacak eylem. Şimdilik sadece "daily_analysis" destekleniyor.' },
-        description: { type: 'string', description: 'Kullanıcıya gösterilecek açıklama' },
-      },
-      required: ['time', 'action', 'description'],
-    },
-  },
-  {
-    name: 'track_habit',
-    description: 'Alışkanlık takip listesini göster — aktif seriler, toplam sayılar ve son yapılma tarihleri.',
-    input_schema: { type: 'object', properties: {}, required: [] },
-  },
-  {
-    name: 'group_by_project',
-    description: 'Bugünkü görevleri proje klasörlerine göre gruplu göster.',
-    input_schema: { type: 'object', properties: {}, required: [] },
-  },
-  {
-    name: 'send_whatsapp_message',
-    description: 'Belirtilen telefon numarasına WhatsApp mesajı gönder. WhatsApp bağlı olmalı. Kullanıcı "WhatsApp\'tan mesaj gönder" veya belirli bir numaraya mesaj atmak istediğinde kullan.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        phone:   { type: 'string', description: 'Telefon numarası — ülke kodu dahil, örn: 905321234567' },
-        message: { type: 'string', description: 'Gönderilecek mesaj metni' },
-      },
-      required: ['phone', 'message'],
-    },
-  },
-  {
-    name: 'add_student',
-    description: 'Mentörlük öğrencisi ekle. İsim ve WhatsApp numarası zorunlu. Grup adı opsiyonel (örn: "Grup A", "Ocak Kohort"). Öğrenci WhatsApp grubundan mesaj attığında aktivitesi otomatik takip edilecek.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        name:  { type: 'string', description: 'Öğrencinin adı soyadı' },
-        phone: { type: 'string', description: 'WhatsApp numarası — ülke kodu dahil, örn: 905321234567' },
-        group: { type: 'string', description: 'Grup adı (opsiyonel), örn: "Grup A"' },
-      },
-      required: ['name', 'phone'],
-    },
-  },
-  {
-    name: 'list_students',
-    description: 'Kayıtlı öğrencileri listele. Grup filtresi ile sadece o gruptakileri göster. Aktivite durumunu (son görülme, sessizlik günü) gösterir.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        group: { type: 'string', description: 'Filtrele: sadece bu gruptaki öğrenciler (opsiyonel)' },
-      },
-      required: [],
-    },
-  },
-  {
-    name: 'student_report',
-    description: 'Öğrenci aktivite raporu: kim kaç gündür sessiz, son ne yazdı, bu hafta kaç mesaj attı. Sessizlik eşiği belirlenebilir.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        min_silent_days: { type: 'number', description: 'Bu kadar gün ve üzeri sessiz olanları göster (varsayılan: 1)' },
-      },
-      required: [],
-    },
-  },
-  {
-    name: 'send_student_message',
-    description: 'İsim veya numara ile öğrenciye WhatsApp mesajı gönder. WhatsApp bağlı olmalı.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        identifier: { type: 'string', description: 'Öğrenci adı (kısmi eşleşme) veya telefon numarası' },
-        message:    { type: 'string', description: 'Gönderilecek mesaj' },
-      },
-      required: ['identifier', 'message'],
-    },
-  },
+  { name: 'add_task',
+    description: 'Yeni görev ekle. Gelecek tarih için date ver (YYYY-MM-DD), bugün için boş bırak.',
+    input_schema: { type: 'object', properties: {
+      time:  { type: 'string', description: 'HH:MM' },
+      title: { type: 'string', description: 'Görev başlığı' },
+      date:  { type: 'string', description: 'YYYY-MM-DD — sadece gelecek tarihler için' },
+    }, required: ['time', 'title'] } },
+  { name: 'edit_task',
+    description: 'Bugünkü bir görevin başlığını değiştir.',
+    input_schema: { type: 'object', properties: {
+      identifier: { type: 'string', description: 'Saat (HH:MM), sıra numarası veya anahtar kelime' },
+      new_title:  { type: 'string' },
+    }, required: ['identifier', 'new_title'] } },
+  { name: 'delete_tasks',
+    description: 'Görev(ler)i sil. Önce confirmed:false ile onay iste, kullanıcı onaylayınca confirmed:true ile tekrar çağır.',
+    input_schema: { type: 'object', properties: {
+      identifiers: { type: 'string', description: '"1,2,3" sıra numaraları, "all" ya da anahtar kelime' },
+      confirmed:   { type: 'boolean' },
+    }, required: ['identifiers', 'confirmed'] } },
+  { name: 'mark_done',
+    description: 'Görevi tamamlandı işaretle. "last" son bekleyeni işaretler.',
+    input_schema: { type: 'object', properties: { identifier: { type: 'string' } }, required: ['identifier'] } },
+  { name: 'reschedule_task',
+    description: 'Görevi yeni saate taşı. Başka güne taşımak için new_date ver (YYYY-MM-DD).',
+    input_schema: { type: 'object', properties: {
+      identifier: { type: 'string' },
+      new_time:   { type: 'string', description: 'HH:MM' },
+      new_date:   { type: 'string', description: 'YYYY-MM-DD (opsiyonel)' },
+    }, required: ['identifier', 'new_time'] } },
+  { name: 'create_daily_plan',
+    description: 'Kullanıcının anlattıklarından bugün için zaman blokları üretip görev olarak ekler.',
+    input_schema: { type: 'object', properties: { description: { type: 'string' } }, required: ['description'] } },
+  { name: 'get_plan',
+    description: 'Görev listesini getir. date verilmezse bugün; başka gün için YYYY-MM-DD.',
+    input_schema: { type: 'object', properties: { date: { type: 'string' } }, required: [] } },
+  { name: 'remember',
+    description: 'Kullanıcı hakkında KALICI değeri olan bir bilgiyi hafızaya kaydet (kişi, hedef, tercih, alışkanlık, proje, önemli olay). Geçici/günlük şeyleri kaydetme. Aynı konuyu güncellemek için aynı key\'i kullan.',
+    input_schema: { type: 'object', properties: {
+      key:      { type: 'string', description: 'Kısa kimlik, ör. "ingilizce-hedefi", "kardesi-ayse". Küçük harf, tire.' },
+      text:     { type: 'string', description: 'Bilginin kendisi, net ve kısa.' },
+      category: { type: 'string', enum: ['kişi', 'hedef', 'tercih', 'alışkanlık', 'proje', 'olay', 'diğer'], description: 'Kategori' },
+    }, required: ['key', 'text'] } },
+  { name: 'forget',
+    description: 'Hafızadan bir bilgiyi sil. key ya da içinde geçen kelime ile eşleşir.',
+    input_schema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] } },
+  { name: 'list_memories',
+    description: 'Kayıtlı hafıza maddelerini listele.',
+    input_schema: { type: 'object', properties: {}, required: [] } },
+  { name: 'save_weekly',
+    description: 'Haftalık düzenli programa madde ekle (ör. "pazartesi 19:00 spor").',
+    input_schema: { type: 'object', properties: {
+      day:      { type: 'string', enum: ['pazar', 'pazartesi', 'salı', 'çarşamba', 'perşembe', 'cuma', 'cumartesi'] },
+      activity: { type: 'string' },
+    }, required: ['day', 'activity'] } },
+  { name: 'analyze_emails',
+    description: 'Gmail e-postalarını analiz et, aksiyon öğelerini çıkar.',
+    input_schema: { type: 'object', properties: {}, required: [] } },
+  { name: 'save_routine',
+    description: 'Günlük rutin kaydet ("her gün X\'te Y yap"). "[Otomatik rutin tetiklendi]" ile başlayan mesajlarda KULLANMA; orada eylemi doğrudan yap.',
+    input_schema: { type: 'object', properties: {
+      text: { type: 'string' }, time: { type: 'string', description: 'HH:MM (opsiyonel)' },
+    }, required: ['text'] } },
+  { name: 'get_routines',
+    description: 'Kayıtlı rutinleri listele.',
+    input_schema: { type: 'object', properties: {}, required: [] } },
+  { name: 'delete_routine',
+    description: 'Bir rutini sil (sıra numarası veya anahtar kelime ile).',
+    input_schema: { type: 'object', properties: { identifier: { type: 'string' } }, required: ['identifier'] } },
+  { name: 'get_current_time',
+    description: 'Şu anki tarih ve saati al.',
+    input_schema: { type: 'object', properties: {}, required: [] } },
+  { name: 'get_calendar_events',
+    description: 'Google Takvim etkinliklerini getir.',
+    input_schema: { type: 'object', properties: { date: { type: 'string', description: 'YYYY-MM-DD, boşsa bugün' } }, required: [] } },
+  { name: 'set_schedule',
+    description: 'Her gün belirli saatte günlük analiz çalıştır ("her gece 00:00\'da analiz yap").',
+    input_schema: { type: 'object', properties: {
+      time: { type: 'string' }, action: { type: 'string', enum: ['daily_analysis'] }, description: { type: 'string' },
+    }, required: ['time', 'action', 'description'] } },
 ];
 
-// ─── Claude: daily planner ────────────────────────────────────────────────────
-const PLANNER_SYSTEM = `Sen bir günlük plan oluşturucususun. Görevleri zaman bloklarına yerleştir.
-
-Kurallar:
-- Her görev 30-90 dakika
-- Görev sayısı sınırsız, gün içine sığacak kadar ekle
-- Çakışan zaman yok
-- Gündüz (09:00-17:00) → planlama, araştırma, yazı, toplantı
-- Akşam (17:00-21:00) → çekim, prodüksiyon, uygulama
-- Akış: fikir → planlama → uygulama/çekim
-- Benzer görevleri birleştir
-
-SADECE JSON döndür: [{"time":"HH:MM","title":"görev başlığı"}]`;
-
-async function generateDailyPlan(userText) {
-  const current    = nowHH();
-  const mem        = loadMemory();
-  const dayName    = DAY_LABELS[todayDayIndex()] || '';
-  const dayItems   = mem.weekly_schedule[todayKey()] || [];
-  const existTimes = pendingTasks().map(t => t.time);
-
-  let ctx = `Şu an: ${current}, Gün: ${dayName}\n`;
-  if (dayItems.length) ctx += `Hafıza (bugün): ${dayItems.join(', ')}\n`;
-  if (mem.rules.length) ctx += `Alışkanlıklar: ${mem.rules.join('; ')}\n`;
-  if (existTimes.length) ctx += `Dolu saatler: ${existTimes.join(', ')}\n`;
-  ctx += `\nKullanıcı mesajı:\n"${userText}"\n\nSadece JSON.`;
-
-  try {
-    const r = await anthropic.messages.create({
-      model: MODEL, max_tokens: 1024,
-      system: PLANNER_SYSTEM,
-      messages: [{ role: 'user', content: ctx }],
-    });
-    const match = r.content[0].text.trim().match(/\[[\s\S]*\]/);
-    if (match) {
-      const blocks = JSON.parse(match[0]).filter(b => b.time && b.title);
-      return blocks;
-    }
-  } catch (e) {
-    console.error('[PLANNER] Hata:', e.message);
-  }
-  return null;
-}
-
-// ─── Daily analysis ───────────────────────────────────────────────────────────
-async function runDailyAnalysis() {
-  updateDailyEODStats(); // snapshot skipped count before analyzing
-  const done    = tasks.filter(t => t.status === 'done');
-  const pending = tasks.filter(t => t.status === 'pending');
-  const total   = tasks.length;
-
-  let summary = '';
-  try {
-    const r = await anthropic.messages.create({
-      model: MODEL, max_tokens: 512,
-      system: `Sen ${ASSISTANT_NAME}, ${USER_NAME}'in asistanısın. Kısa, samimi ve motive edici bir günlük analiz yaz.`,
-      messages: [{
-        role: 'user', content:
-          `Bugünün görev özeti:\n` +
-          `- Toplam: ${total}\n` +
-          `- Tamamlanan (${done.length}): ${done.map(t => t.title).join(', ') || 'yok'}\n` +
-          `- Tamamlanmayan (${pending.length}): ${pending.map(t => t.title).join(', ') || 'yok'}\n\n` +
-          `2-3 cümle ile samimi bir değerlendirme yaz. Başarıları kutla, tamamlanmayanlar için de motive et.`,
-      }],
-    });
-    summary = r.content[0].text.trim();
-  } catch (e) {
-    summary = done.length
-      ? `${USER_NAME}, bugün ${done.length} görev tamamladınız 🎉`
-      : `${USER_NAME}, bugün görev tamamlanmadı.`;
-  }
-
-  send(`🌙 *Gece Analizi*\n\n${summary}`);
-
-  if (pending.length > 0) {
-    pendingAnalysisReschedule = pending.map(t => ({ title: t.title, time: t.time }));
-    const list = pending.map(t => `• ${t.time} — ${t.title}`).join('\n');
-    send(`📋 Tamamlanmayan ${pending.length} görev:\n${list}\n\nYarına aynı saatlerde ekleyeyim mi? (Evet / Hayır)`);
-  }
-}
-
-// ─── Schedule registration ────────────────────────────────────────────────────
-const registeredSchedules = new Set();
-
-function registerSchedule(s) {
-  const key = `${s.action}@${s.time}`;
-  if (registeredSchedules.has(key)) return; // already registered
-  registeredSchedules.add(key);
-
-  const [h, m] = s.time.split(':').map(Number);
-  const cronExpr = `${m} ${h} * * *`;
-
-  cron.schedule(cronExpr, () => {
-    console.log(`[CRON] Zamanlama tetiklendi: ${s.description}`);
-    if (s.action === 'daily_analysis') runDailyAnalysis();
-    else if (s.action === 'routine' && s.text) {
-      const trigger = `[Otomatik rutin tetiklendi — yeni kayıt oluşturma, sadece şimdi yap]: ${s.text}`;
-      runAgent(trigger).catch(e => console.error('[CRON] Rutin hatası:', e.message));
-    }
-  }, { timezone: TZ });
-
-  console.log(`[CRON] Zamanlama kaydedildi: ${s.description} (${cronExpr})`);
-}
-
-function registerSavedSchedules() {
-  const schedules = loadSchedules();
-  schedules.forEach(registerSchedule);
-  if (schedules.length) console.log(`[SYS] ${schedules.length} kayıtlı zamanlama yüklendi.`);
-}
-
-// ─── Groq: voice → text ───────────────────────────────────────────────────────
-async function transcribeVoice(fileId) {
-  const GROQ_KEY = process.env.GROQ_API_KEY;
-  if (!GROQ_KEY) return null;
-
-  const fileLink = await bot.getFileLink(fileId);
-  const chunks = [];
-  await new Promise((resolve, reject) => {
-    https.get(fileLink, res => {
-      res.on('data', c => chunks.push(c));
-      res.on('end', resolve);
-      res.on('error', reject);
-    }).on('error', reject);
-  });
-  const audioBuffer = Buffer.concat(chunks);
-
-  // Send to Groq Whisper via multipart form
-  const boundary = '----FormBoundary' + Date.now();
-  const filename = 'voice.ogg';
-  const disposition = `form-data; name="file"; filename="${filename}"`;
-  const body = Buffer.concat([
-    Buffer.from(`--${boundary}\r\nContent-Disposition: ${disposition}\r\nContent-Type: audio/ogg\r\n\r\n`),
-    audioBuffer,
-    Buffer.from(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\nwhisper-large-v3-turbo\r\n`),
-    Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="language"\r\n\r\ntr\r\n`),
-    Buffer.from(`--${boundary}--\r\n`),
-  ]);
-
-  return new Promise((resolve, reject) => {
-    const req = require('https').request({
-      hostname: 'api.groq.com',
-      path: '/openai/v1/audio/transcriptions',
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${GROQ_KEY}`,
-        'Content-Type': `multipart/form-data; boundary=${boundary}`,
-        'Content-Length': body.length,
-      },
-    }, res => {
-      const chunks = [];
-      res.on('data', c => chunks.push(c));
-      res.on('end', () => {
-        try {
-          const data = JSON.parse(Buffer.concat(chunks).toString());
-          resolve(data.text || null);
-        } catch { resolve(null); }
-      });
-    });
-    req.on('error', reject);
-    req.write(body);
-    req.end();
-  });
-}
-
-// ─── Claude: image → tasks ────────────────────────────────────────────────────
-function downloadPhoto(fileId) {
-  return bot.getFileLink(fileId).then(url => new Promise((resolve, reject) => {
-    const chunks = [];
-    https.get(url, res => {
-      res.on('data', c => chunks.push(c));
-      res.on('end',  () => resolve(Buffer.concat(chunks)));
-      res.on('error', reject);
-    }).on('error', reject);
-  }));
-}
-
-async function extractTasksFromPhoto(buffer, caption) {
-  const b64 = buffer.toString('base64');
-  try {
-    const r = await anthropic.messages.create({
-      model: MODEL, max_tokens: 1024,
-      system: 'Görselden görevleri çıkar. Saatler varsa al. SADECE JSON döndür: [{"title":"görev","time":"HH:MM veya null"}]',
-      messages: [{ role: 'user', content: [
-        { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64 } },
-        { type: 'text',  text: caption ? `Açıklama: "${caption}"\nGörevleri çıkar.` : 'Görevleri çıkar.' },
-      ]}],
-    });
-    const match = r.content[0].text.trim().match(/\[[\s\S]*\]/);
-    if (match) return JSON.parse(match[0]).filter(i => i.title);
-  } catch (e) { console.error('[VISION] Hata:', e.message); }
-  return [];
-}
-
-async function handlePhoto(msg) {
-  send('⏳ Fotoğraf analiz ediliyor...');
-
-  let buffer;
-  try {
-    buffer = await downloadPhoto(msg.photo[msg.photo.length - 1].file_id);
-  } catch {
-    send('❌ Fotoğraf indirilemedi.');
-    return;
-  }
-
-  const items = await extractTasksFromPhoto(buffer, (msg.caption || '').trim());
-  if (!items.length) { send('❌ Fotoğrafta görev bulunamadı.'); return; }
-
-  // Items with a time → add directly
-  const withTime    = items.filter(i => i.time && parseTime(i.time));
-  const withoutTime = items.filter(i => !i.time || !parseTime(i.time));
-  const added       = [];
-
-  for (const item of withTime) {
-    const t = parseTime(item.time);
-    if (slotTaken(t)) continue;
-    if (tasks.length >= MAX_TASKS) break;
-    added.push(addTask(item.title, t));
-  }
-
-  // Items without a time → plan them
-  if (withoutTime.length && tasks.length < MAX_TASKS) {
-    const plan = await generateDailyPlan(withoutTime.map(i => i.title).join(', '));
-    if (plan && plan.length) {
-      for (const b of plan) {
-        const t = parseTime(b.time);
-        if (!t || slotTaken(t) || tasks.length >= MAX_TASKS) continue;
-        added.push(addTask(b.title, t));
-      }
-    }
-  }
-
-  if (!added.length) { send('❌ Görev eklenemedi (slot dolu veya limit aşıldı).'); return; }
-  send('✅ Eklendi:\n' + added.map(t => `${t.time} — ${t.title}`).join('\n'));
-}
-
-// ─── Agent: tool helpers ──────────────────────────────────────────────────────
 function findTask(identifier) {
   if (!identifier) return null;
   const id = String(identifier).trim();
+  if (id === 'last') return [...tasks].reverse().find(t => t.status === 'pending') || null;
 
-  if (id === 'last') {
-    return [...tasks].reverse().find(t => t.status === 'pending') || null;
-  }
-
-  // Index number
-  const num = parseInt(id);
-  if (!isNaN(num) && num >= 1) {
-    const sorted = sortedTasks();
-    const t = sorted[num - 1];
-    return (t && t.status === 'pending') ? t : null;
-  }
-
-  // HH:MM time
   const parsed = parseTime(id);
-  if (parsed) {
-    return tasks.find(t => t.time === parsed && t.status === 'pending') || null;
-  }
+  if (parsed) return tasks.find(t => t.time === parsed && t.status === 'pending') || null;
 
-  // Keyword search
+  const num = parseInt(id, 10);
+  if (/^\d+$/.test(id) && num >= 1) {
+    const t = sortedTasks()[num - 1];
+    return t || null;
+  }
   const kw = id.toLowerCase();
   return tasks.find(t => t.status === 'pending' && t.title.toLowerCase().includes(kw)) || null;
 }
+
+const slug = s => String(s).toLowerCase()
+  .replace(/ı/g, 'i').replace(/ğ/g, 'g').replace(/ü/g, 'u').replace(/ş/g, 's').replace(/ö/g, 'o').replace(/ç/g, 'c')
+  .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 50) || 'not';
 
 async function executeTool(name, input) {
   switch (name) {
@@ -1030,370 +333,200 @@ async function executeTool(name, input) {
     case 'add_task': {
       const t = parseTime(input.time);
       if (!t) return `❌ Geçersiz saat: ${input.time}`;
-
-      // Future date: save to DB only, not in-memory
-      if (input.date) {
-        const today = new Date().toLocaleDateString('sv-SE', { timeZone: TZ });
-        if (input.date > today) {
-          const futureTask = { id: `t${idCounter++}`, title: input.title, time: t, status: 'pending' };
-          dbAdapter?.syncTask(futureTask, input.date);
-          return `✅ ${input.date} tarihine eklendi: ${t} — ${input.title}`;
-        }
+      if (input.date && input.date > todayStr()) {
+        const future = { id: newId(), title: input.title, time: t, status: 'pending' };
+        const ok = await db.syncTask(future, input.date);
+        return ok ? `✅ ${input.date} için eklendi: ${t} — ${input.title}` : '❌ Kaydedilemedi (veritabanına ulaşılamadı), tekrar dene.';
       }
-
-      if (tasks.filter(x => x.status === 'pending').length >= MAX_TASKS)
-        return `❌ Maksimum ${MAX_TASKS} görev limitine ulaşıldı.`;
-      if (slotTaken(t)) return `❌ ${t} saatinde zaten görev var.`;
-
-      // WhatsApp source: ask for Telegram confirmation before adding
-      if (_waCurrentJid && !_pendingWATaskConfirm) {
-        _pendingWATaskConfirm = { jid: _waCurrentJid, title: input.title, time: t };
-        sendButtons(
-          `📲 *WhatsApp'tan görev:*\n\n⏳ ${t} — ${input.title}\n\nEkleyeyim mi?`,
-          [
-            { label: '✅ Evet, ekle', data: 'WA_CONFIRM:yes' },
-            { label: '❌ Hayır',      data: 'WA_CONFIRM:no' },
-          ]
-        );
-        return `Telegram onayı bekleniyor: "${t} — ${input.title}"`;
-      }
-
-      const task = addTask(input.title, t, input.project || null);
-      const projLabel = task.project ? ` [${task.project}]` : '';
-      return `✅ Eklendi: ${task.time} — ${task.title}${projLabel}`;
+      const clash = slotTaken(t);
+      const task  = addTask(input.title, t);
+      return `✅ Eklendi: ${task.time} — ${task.title}${clash ? ' (aynı saatte başka bir görev de var)' : ''}`;
     }
 
     case 'edit_task': {
       const task = findTask(input.identifier);
-      if (!task) return `❌ "${input.identifier}" görev bulunamadı.`;
+      if (!task) return `❌ "${input.identifier}" bulunamadı.`;
       const old = task.title;
       task.title = input.new_title;
-      firedKeys.delete(`fire:${task.id}:${task.time}`);
-      firedKeys.delete(`pre:${task.id}:${task.time}`);
-      dbAdapter?.syncTask(task);
+      trackSync(task);
       return `✅ Güncellendi: ${task.time} — ${old} → ${task.title}`;
     }
 
     case 'delete_tasks': {
       const sorted = sortedTasks();
       let toDelete = [];
-
-      if (String(input.identifiers) === 'all') {
+      const idf = String(input.identifiers).trim();
+      if (idf === 'all') {
         toDelete = sorted.filter(t => t.status === 'pending');
+      } else if (/^[\d,\s]+$/.test(idf)) {
+        toDelete = idf.split(',').map(n => sorted[parseInt(n.trim(), 10) - 1]).filter(Boolean);
       } else {
-        const nums = String(input.identifiers).split(',').map(n => parseInt(n.trim())).filter(n => !isNaN(n));
-        if (nums.length) {
-          toDelete = nums.map(n => sorted[n - 1]).filter(t => t && t.status === 'pending');
-        } else {
-          const found = findTask(input.identifiers);
-          if (found) toDelete = [found];
-        }
+        const f = findTask(idf);
+        if (f) toDelete = [f];
       }
-
       if (!toDelete.length) return '❌ Silinecek görev bulunamadı.';
-
       if (!input.confirmed) {
         pendingDeleteIds = toDelete.map(t => t.id);
-        return `Şunları silmek istiyor musunuz?\n${toDelete.map(t => `• ${t.time} — ${t.title}`).join('\n')}\n\nEvet / Hayır?`;
+        return `Şunlar silinecek, onay bekliyorum:\n${toDelete.map(t => `• ${t.time} — ${t.title}`).join('\n')}`;
       }
-
-      const deleted = tasks.filter(t => toDelete.map(x => x.id).includes(t.id));
-      tasks = tasks.filter(t => !toDelete.map(x => x.id).includes(t.id));
-      deleted.forEach(t => dbAdapter?.deleteTask(t.id));
+      const removed = removeTasks(toDelete.map(t => t.id));
       pendingDeleteIds = [];
-      return `🗑 Silindi:\n${deleted.map(t => `• ${t.time} — ${t.title}`).join('\n')}`;
+      return `🗑 Silindi:\n${removed.map(t => `• ${t.time} — ${t.title}`).join('\n')}`;
     }
 
     case 'mark_done': {
-      const task = findTask(input.identifier) ||
-        (pendingReschedule ? tasks.find(t => t.id === pendingReschedule) : null) ||
-        [...tasks].reverse().find(t => t.status === 'pending');
+      const task = findTask(input.identifier)
+        || (pendingReschedule ? tasks.find(t => t.id === pendingReschedule.id) : null)
+        || [...tasks].reverse().find(t => t.status === 'pending');
       if (!task) return '❌ Tamamlanacak bekleyen görev yok.';
       task.status = 'done';
       pendingReschedule = null;
-      dbAdapter?.updateTaskStatus(task.id, 'done');
-      // Record daily stat + check habit streak
-      recordDailyDone();
-      const habitResult = updateHabitStreak(task.title, true);
-      return `✅ Tamamlandı: ${task.time} — ${task.title}${habitMilestoneMsg(habitResult)}`;
+      db.updateTaskStatus(task.id, 'done');
+      return `✅ Tamamlandı: ${task.time} — ${task.title}`;
     }
 
     case 'reschedule_task': {
-      const task = findTask(input.identifier) ||
-        (pendingReschedule ? tasks.find(t => t.id === pendingReschedule) : null);
-      if (!task) return `❌ "${input.identifier}" görev bulunamadı.`;
+      const task = findTask(input.identifier)
+        || (pendingReschedule ? tasks.find(t => t.id === pendingReschedule.id) : null);
+      if (!task) return `❌ "${input.identifier}" bulunamadı.`;
       const newTime = parseTime(input.new_time);
       if (!newTime) return `❌ Geçersiz saat: ${input.new_time}`;
-      if (slotTaken(newTime)) return `❌ ${newTime} saati dolu.`;
-      const old = task.time;
-      firedKeys.delete(`fire:${task.id}:${old}`);
-      firedKeys.delete(`pre:${task.id}:${old}`);
-      task.time = newTime;
       pendingReschedule = null;
-      dbAdapter?.syncTask(task);
-      // Record postpone stat + pattern
-      recordDailyPostponed(task.title);
+      if (input.new_date && input.new_date > todayStr()) {
+        // başka güne taşı: bugünden çıkar, hedef güne yaz (aynı id → DB'de tarih de güncellenir)
+        const moved = { ...task, time: newTime, status: 'pending' };
+        tasks = tasks.filter(t => t.id !== task.id);
+        const ok = await db.syncTask(moved, input.new_date);
+        return ok ? `✅ ${input.new_date} ${newTime}'e taşındı: ${task.title}` : '❌ Taşınamadı, tekrar dene.';
+      }
+      task.time = newTime;
+      trackSync(task);
       return `✅ Taşındı: ${task.time} — ${task.title}`;
     }
 
     case 'create_daily_plan': {
-      if (pendingTasks().length >= MAX_TASKS)
-        return `❌ Plan dolu (${MAX_TASKS} görev). Önce mevcut görevleri tamamlayalım.`;
       const blocks = await generateDailyPlan(input.description);
       if (!blocks || !blocks.length) return '❌ Plan oluşturulamadı.';
       const added = [];
       for (const b of blocks) {
         const t = parseTime(b.time);
-        if (!t || slotTaken(t) || tasks.length >= MAX_TASKS) continue;
+        if (!t || slotTaken(t)) continue;
         added.push(addTask(b.title, t));
       }
-      if (!added.length) return '❌ Tüm slotlar dolu.';
-      return `Plan hazır!\n${added.map(t => `⏳ ${t.time} — ${t.title}`).join('\n')}`;
+      if (!added.length) return '❌ Tüm saatler dolu çıktı.';
+      return `Plan hazır:\n${added.map(t => `⏳ ${t.time} — ${t.title}`).join('\n')}`;
     }
 
-    case 'get_plan':
-      return planText();
-
-    case 'save_memory': {
-      if (input.type === 'weekly_schedule' && input.day) {
-        saveWeeklyActivity(input.day.toLowerCase(), input.value);
-        return `🧠 Haftalık programa eklendi: ${input.day} — ${input.value}`;
-      } else {
-        saveRule(input.value);
-        return `🧠 Alışkanlık kaydedildi: ${input.value}`;
+    case 'get_plan': {
+      if (input.date && input.date !== todayStr()) {
+        const rows = await db.getTasks(input.date);
+        if (!rows) return '❌ Veritabanına ulaşılamadı.';
+        if (!rows.length) return `📋 ${input.date} için görev yok.`;
+        return planText(rows, `📋 ${input.date} (${DAY_LABELS[dowOf(input.date)]}) planı:`);
       }
+      return planText();
+    }
+
+    case 'remember': {
+      const key = slug(input.key || input.text);
+      const rec = { t: String(input.text).trim(), c: input.category || 'genel', at: new Date().toISOString() };
+      if (!rec.t) return '❌ Boş bilgi kaydedilmez.';
+      const ok = await db.putMemory('fact', key, JSON.stringify(rec));
+      if (!ok) return '❌ Hafızaya yazılamadı.';
+      const i = mem.facts.findIndex(f => f.key === key);
+      const fact = { key, text: rec.t, category: rec.c, at: rec.at };
+      if (i >= 0) mem.facts[i] = fact; else mem.facts.unshift(fact);
+      return `🧠 Kaydedildi (${key}): ${rec.t}`;
+    }
+
+    case 'forget': {
+      const q = String(input.query).toLowerCase().trim();
+      if (q.length < 3) return '❌ Neyi unutacağımı biraz daha net söyle (en az 3 harf).';
+      const hits = mem.facts.filter(f => f.key === q || f.key.includes(slug(q)) || f.text.toLowerCase().includes(q));
+      if (!hits.length) return `❌ "${input.query}" ile eşleşen bir şey yok.`;
+      if (hits.length > 3) return `Çok fazla eşleşme var (${hits.length}), hangisi?\n` + hits.map(h => `• ${h.text}  [${h.key}]`).join('\n');
+      for (const h of hits) await db.deleteMemory('fact', h.key);
+      mem.facts = mem.facts.filter(f => !hits.includes(f));
+      return `🗑 Unuttum:\n${hits.map(h => `• ${h.text}`).join('\n')}`;
+    }
+
+    case 'list_memories':
+      return mem.facts.length
+        ? mem.facts.map(f => `• (${f.category}) ${f.text}  [${f.key}]`).join('\n')
+        : 'Henüz kayıtlı bir şey yok.';
+
+    case 'save_weekly': {
+      const day = String(input.day).toLowerCase();
+      const list = [...(mem.weekly[day] || [])];
+      if (!list.includes(input.activity)) list.push(input.activity);
+      const ok = await db.putMemory('weekly', day, JSON.stringify(list));
+      if (!ok) return '❌ Kaydedilemedi.';
+      mem.weekly[day] = list;
+      return `📅 Haftalık düzene eklendi: ${day} — ${input.activity}`;
     }
 
     case 'save_routine': {
-      const routineText = input.text;
-      const routineTime = input.time || null;
-      // Save to web app DB
-      dbAdapter?.saveRoutine(routineText, routineTime);
-      // If time given, also persist as a cron schedule so it survives restarts
-      if (routineTime) {
-        const s = { time: routineTime, action: 'routine', text: routineText, description: routineText };
-        saveSchedule(s);
-        registerSchedule(s);
-        return `🔁 Rutin kaydedildi ve zamanlama oluşturuldu: "${routineText}" — Her gün ${routineTime}'da otomatik çalışacak.`;
-      }
-      return `🔁 Günlük rutin kaydedildi: "${routineText}" — Web uygulamasında Günlük Rutinler bölümünde görünür.`;
+      const time = input.time ? parseTime(input.time) : null;
+      if (input.time && !time) return `❌ Geçersiz saat: ${input.time}`;
+      const ok = await db.saveRoutine(input.text, time);
+      if (!ok) return '❌ Rutin kaydedilemedi.';
+      await refreshRoutines();
+      return time
+        ? `🔁 Rutin kaydedildi: "${input.text}" — her gün ${time}'da çalışacak.`
+        : `🔁 Rutin kaydedildi: "${input.text}"`;
     }
 
-    case 'get_routines': {
-      if (!dbAdapter) return '❌ DB bağlantısı yok.';
-      const routines = await dbAdapter.getRoutines();
-      if (!routines.length) return '📋 Kayıtlı günlük rutin yok.';
-      return '📋 Günlük rutinler:\n' + routines.map((r, i) =>
-        `${i + 1}. ${r.time ? `${r.time} — ` : ''}${r.text}`
-      ).join('\n');
+    case 'get_routines':
+      return routines.length
+        ? '📋 Rutinler:\n' + routines.map((r, i) => `${i + 1}. ${r.time ? r.time + ' — ' : ''}${r.text}`).join('\n')
+        : '📋 Kayıtlı rutin yok.';
+
+    case 'delete_routine': {
+      const idf = String(input.identifier).trim().toLowerCase();
+      const r = /^\d+$/.test(idf) ? routines[parseInt(idf, 10) - 1] : routines.find(x => x.text.toLowerCase().includes(idf));
+      if (!r) return '❌ Rutin bulunamadı.';
+      const ok = await db.deleteRoutine(r.id);
+      if (!ok) return '❌ Silinemedi.';
+      await refreshRoutines();
+      return `🗑 Rutin silindi: ${r.text}`;
     }
 
-    case 'get_current_time': {
-      const t = nowHH();
-      const d = new Date().toLocaleDateString('sv-SE', { timeZone: TZ });
-      const day = DAY_LABELS[todayDayIndex()] || '';
-      return `🕐 Şu an: ${t} | Tarih: ${d} (${day}) — İstanbul saati`;
-    }
+    case 'get_current_time':
+      return `🕐 ${nowHH()} | ${todayStr()} (${todayLabel()}) — ${TZ}`;
 
     case 'get_calendar_events': {
-      if (!dbAdapter) return '❌ DB bağlantısı yok.';
-      const calDate = input.date || new Date().toLocaleDateString('sv-SE', { timeZone: TZ });
-      const events = await dbAdapter.getCalendarEvents(calDate);
-      if (events && events.error) return `❌ Google Takvim hatası: ${events.error}`;
-      if (!Array.isArray(events) || events.length === 0) return `📅 ${calDate} tarihinde Google Takvim'de etkinlik yok.`;
-      return `📅 Google Takvim (${calDate}):\n` + events.map(e =>
-        `• ${e.allDay ? 'Tüm gün' : e.start} — ${e.title}${e.location ? ` 📍 ${e.location}` : ''}`
-      ).join('\n');
+      const date = input.date || todayStr();
+      const ev = await db.getCalendarEvents(date);
+      if (ev && ev.error) return `❌ Google Takvim hatası: ${ev.error}`;
+      if (!Array.isArray(ev)) return '❌ Takvime ulaşılamadı (Google Takvim bağlı mı?).';
+      if (!ev.length) return `📅 ${date} tarihinde etkinlik yok.`;
+      return `📅 Google Takvim (${date}):\n` + ev.map(e => `• ${e.allDay ? 'Tüm gün' : e.start} — ${e.title}${e.location ? ' 📍 ' + e.location : ''}`).join('\n');
     }
 
     case 'set_schedule': {
-      const s = { time: input.time, action: input.action, description: input.description };
-      saveSchedule(s);
+      const time = parseTime(input.time);
+      if (!time) return `❌ Geçersiz saat: ${input.time}`;
+      const s = { time, action: input.action, description: input.description };
+      const ok = await db.putMemory('schedule', `${s.action}@${s.time}`, JSON.stringify(s));
+      if (!ok) return '❌ Kaydedilemedi.';
+      mem.schedules = [...mem.schedules.filter(x => !(x.action === s.action && x.time === s.time)), s];
       registerSchedule(s);
-      return `⏰ Zamanlama kaydedildi: Her gece ${s.time}'da ${s.description} — aktif!`;
+      return `⏰ Kaydedildi: her gün ${s.time} — ${s.description}`;
     }
 
     case 'analyze_emails': {
-      try {
-        const webUrl    = process.env.WEB_APP_URL || 'http://localhost:3000';
-        const botSecret = process.env.BOT_SECRET || 'organic-bot-internal';
-        const userId    = process.env.WEB_USER_ID || '';
-        const res  = await fetch(`${webUrl}/api/email/bot-analyze`, {
-          method: 'POST',
-          headers: {
-            'x-bot-secret':  botSecret,
-            'x-bot-user-id': userId,
-          },
+      const r = await db.analyzeEmails();
+      if (!r.ok || !r.data) return '❌ E-postalar alınamadı (Gmail bağlı mı?).';
+      const { summary, actionItems, emailCount } = r.data;
+      let out = `${emailCount} e-posta analiz edildi.\n`;
+      if (summary) out += `Özet: ${summary}\n`;
+      if (actionItems && actionItems.length) {
+        out += `\nAksiyon öğeleri (${actionItems.length}):\n`;
+        actionItems.forEach((it, i) => {
+          out += `${i + 1}. [${it.type}] ${it.title}${it.time ? ' — ' + it.time : ''}${it.from ? ' (' + it.from + ')' : ''}\n`;
         });
-        const data = await res.json();
-
-        if (!res.ok) {
-          const errorMsg = data.error || 'E-postalar alınamadı.';
-
-          // Auth expired or not connected → send reconnect button to Telegram
-          if (data.errorType === 'auth_expired' || data.errorType === 'not_connected') {
-            const webAppUrl = process.env.WEB_APP_URL_PUBLIC || webUrl;
-            bot.sendMessage(CHAT_ID, `⚠️ ${errorMsg}\n\nGmail bağlantısını yenilemek için aşağıdaki butona tıklayın:`, {
-              reply_markup: {
-                inline_keyboard: [[
-                  { text: '🔗 Gmail\'i Yeniden Bağla', url: `${webAppUrl}/settings` },
-                ]],
-              },
-            });
-            return `⚠️ ${errorMsg}`;
-          }
-
-          return `❌ ${errorMsg}`;
-        }
-
-        const { summary, actionItems, emailCount } = data;
-        const typeIcons = { meeting: '🗓', action: '✅', deadline: '⏰', info: 'ℹ️' };
-        const priorityMark = { high: '🔴', medium: '🟡', low: '🟢' };
-
-        let result = `📧 *${emailCount} e-posta analiz edildi*\n`;
-        if (summary) result += `\n${summary}\n`;
-
-        if (actionItems?.length) {
-          result += `\n*Aksiyon gerektiren (${actionItems.length}):*\n`;
-          actionItems.forEach((item, i) => {
-            const icon = typeIcons[item.type] || '•';
-            const prio = priorityMark[item.priority] || '';
-            result += `\n${i + 1}. ${icon} ${prio} *${item.title}*`;
-            if (item.time) result += `\n   ⏱ ${item.time}`;
-            if (item.from) result += `\n   📨 ${item.from}`;
-          });
-        } else {
-          result += '\n✅ Bugün için aksiyon gerektiren e-posta yok.';
-        }
-        return result;
-      } catch (e) {
-        return `❌ E-posta analizi başarısız: ${e.message}`;
-      }
-    }
-
-    case 'track_habit': {
-      const mem = loadMemory();
-      const habits = mem.habits || {};
-      if (!Object.keys(habits).length) {
-        return '📊 Henüz takip edilen alışkanlık yok.\nGörevler tamamlandıkça otomatik algılanır (spor, okuma, meditasyon vb.)';
-      }
-      const lines = ['📊 *Alışkanlık Takibi:*'];
-      for (const [habit, h] of Object.entries(habits).sort(([,a],[,b]) => b.streak - a.streak)) {
-        const fire = h.streak >= 30 ? '🏆' : h.streak >= 7 ? '🔥' : h.streak >= 3 ? '⭐' : '•';
-        lines.push(`${fire} ${habit}: ${h.streak} gün seri | Toplam: ${h.total} | Son: ${h.last_done || '-'}`);
-      }
-      return lines.join('\n');
-    }
-
-    case 'group_by_project': {
-      if (!tasks.length) return '📋 Görev yok.';
-      const grouped = {};
-      const noProj  = [];
-      for (const t of sortedTasks()) {
-        if (t.project) { (grouped[t.project] = grouped[t.project] || []).push(t); }
-        else noProj.push(t);
-      }
-      if (!Object.keys(grouped).length) return planText();
-      let out = '📋 *Görevler (Projeye Göre):*';
-      for (const [proj, ptasks] of Object.entries(grouped)) {
-        out += `\n\n📁 *${proj}*\n`;
-        ptasks.forEach(t => { out += `  ${t.status === 'done' ? '✅' : '⏳'} ${t.time} — ${t.title}\n`; });
-      }
-      if (noProj.length) {
-        out += '\n📁 *Genel*\n';
-        noProj.forEach(t => { out += `  ${t.status === 'done' ? '✅' : '⏳'} ${t.time} — ${t.title}\n`; });
-      }
-      return out.trim();
-    }
-
-    case 'send_whatsapp_message': {
-      if (!waModule) return '❌ WhatsApp entegrasyonu aktif değil (WA_ENABLED=true ayarlayın).';
-      const { connected } = waModule.getWAStatus();
-      if (!connected) return '❌ WhatsApp bağlı değil. Telegram\'dan bağlantı kurun.';
-      try {
-        await waModule.sendWA(input.phone, input.message);
-        return `✅ WhatsApp mesajı gönderildi → ${input.phone}`;
-      } catch (e) {
-        return `❌ WhatsApp mesajı gönderilemedi: ${e.message}`;
-      }
-    }
-
-    case 'add_student': {
-      if (!studentsModule) return '❌ Öğrenci modülü yüklenemedi.';
-      const result = studentsModule.addStudent(input.name, input.phone, input.group || '');
-      if (result.error) return `❌ ${result.error}`;
-      return `✅ Öğrenci eklendi: ${result.name} (${result.phone})${result.group ? ` — Grup: ${result.group}` : ''}`;
-    }
-
-    case 'list_students': {
-      if (!studentsModule) return '❌ Öğrenci modülü yüklenemedi.';
-      const list = studentsModule.loadStudents();
-      if (!list.length) return '📋 Henüz öğrenci kaydı yok. "add_student" ile ekle.';
-      const filtered = input.group
-        ? list.filter(s => s.group?.toLowerCase().includes(input.group.toLowerCase()))
-        : list;
-      if (!filtered.length) return `❌ "${input.group}" grubunda öğrenci yok.`;
-      const activity = studentsModule.loadActivity();
-      const today = todayISO();
-      const lines = [`👥 ${filtered.length} öğrenci:\n`];
-      const byGroup = {};
-      for (const s of filtered) {
-        const g = s.group || 'Grup yok';
-        (byGroup[g] = byGroup[g] || []).push(s);
-      }
-      for (const [grp, students] of Object.entries(byGroup)) {
-        lines.push(`📁 ${grp}`);
-        for (const s of students) {
-          const act = activity[s.phone] || {};
-          const lastDate = act.lastMessageDate;
-          const daysSilent = lastDate
-            ? Math.max(0, Math.floor((Date.now() - new Date(lastDate + 'T00:00:00').getTime()) / 86400000))
-            : 999;
-          const status = daysSilent === 999 ? '❓ hiç mesaj yok'
-            : daysSilent === 0 ? '🟢 bugün aktif'
-            : daysSilent === 1 ? '🟡 dün aktif'
-            : daysSilent <= 3 ? `🟠 ${daysSilent}g sessiz`
-            : `🔴 ${daysSilent === 999 ? '??' : daysSilent}g sessiz`;
-          lines.push(`  ${s.name} · ${status}`);
-        }
-      }
-      return lines.join('\n');
-    }
-
-    case 'student_report': {
-      if (!studentsModule) return '❌ Öğrenci modülü yüklenemedi.';
-      const minDays = input.min_silent_days ?? 1;
-      const report = studentsModule.getStudentReport().filter(s => s.daysSilent >= minDays);
-      if (!report.length) return `✅ ${minDays}+ gün sessiz öğrenci yok! Herkes aktif.`;
-      const lines = [`📊 ${minDays}+ gün sessiz öğrenciler (${report.length}):\n`];
-      for (const s of report) {
-        const days = s.daysSilent === 999 ? 'hiç mesaj atmadı' : `${s.daysSilent} gündür sessiz`;
-        const last = s.lastMessage ? `\n    Son: "${s.lastMessage.slice(0, 60)}"` : '';
-        const flag = s.flag === 'critical' ? '🔴' : s.flag === 'warning' ? '🟠' : '🟡';
-        lines.push(`${flag} ${s.name}${s.group ? ` (${s.group})` : ''} — ${days}${last}`);
-      }
-      return lines.join('\n');
-    }
-
-    case 'send_student_message': {
-      if (!studentsModule) return '❌ Öğrenci modülü yüklenemedi.';
-      if (!waModule) return '❌ WhatsApp entegrasyonu aktif değil.';
-      const { connected } = waModule.getWAStatus();
-      if (!connected) return '❌ WhatsApp bağlı değil.';
-      const students = studentsModule.loadStudents();
-      const lower    = input.identifier.toLowerCase();
-      const clean    = input.identifier.replace(/\D/g, '');
-      const found    = students.find(s =>
-        s.name.toLowerCase().includes(lower) ||
-        (clean.length >= 5 && s.phone === clean)
-      );
-      if (!found) return `❌ "${input.identifier}" adında/numarasında öğrenci bulunamadı.`;
-      try {
-        await waModule.sendWA(found.phone, input.message);
-        return `✅ ${found.name}'e (${found.phone}) WhatsApp mesajı gönderildi.`;
-      } catch (e) {
-        return `❌ Gönderilemedi: ${e.message}`;
-      }
+      } else out += 'Aksiyon gerektiren e-posta yok.';
+      return out;
     }
 
     default:
@@ -1401,787 +534,502 @@ async function executeTool(name, input) {
   }
 }
 
-// ─── Agent: main loop ─────────────────────────────────────────────────────────
-// waJid: optional WhatsApp JID — if set, response is also sent to WA
-async function runAgentFromWA(text, jid) {
-  _waCurrentJid = jid;
+// ─── Plan üretici ─────────────────────────────────────────────────────────────
+const PLANNER_SYSTEM = `Sen bir günlük plan oluşturucususun. Görevleri zaman bloklarına yerleştir.
+Kurallar:
+- Her görev 30-90 dakika, çakışma yok, gün içine sığacak kadar
+- Gündüz (09:00-17:00) → planlama, araştırma, yazı, toplantı; akşam (17:00-21:00) → çekim, prodüksiyon, uygulama
+- Benzer görevleri birleştir; şu andan ÖNCEKİ saatlere görev koyma
+SADECE JSON döndür: [{"time":"HH:MM","title":"görev başlığı"}]`;
+
+async function generateDailyPlan(userText) {
+  let ctx = `Şu an: ${nowHH()}, Gün: ${todayLabel()}\n`;
+  const dayItems = mem.weekly[todayKey()] || [];
+  if (dayItems.length) ctx += `Haftalık düzen (bugün): ${dayItems.join(', ')}\n`;
+  const habits = mem.facts.filter(f => f.category === 'alışkanlık').map(f => f.text);
+  if (habits.length) ctx += `Alışkanlıklar: ${habits.join('; ')}\n`;
+  const taken = pendingTasks().map(t => t.time);
+  if (taken.length) ctx += `Dolu saatler: ${taken.join(', ')}\n`;
+  ctx += `\nKullanıcı mesajı:\n"${userText}"\n\nSadece JSON.`;
   try {
-    await runAgent(text);
-  } finally {
-    _waCurrentJid = null;
-  }
+    const r = await anthropic.messages.create({
+      model: MODEL, max_tokens: 1024, system: PLANNER_SYSTEM,
+      messages: [{ role: 'user', content: ctx }],
+    });
+    const text  = r.content.filter(b => b.type === 'text').map(b => b.text).join('');
+    const match = text.match(/\[[\s\S]*\]/);
+    if (match) return JSON.parse(match[0]).filter(b => b.time && b.title);
+  } catch (e) { console.error('[PLANNER]', e.message); }
+  return null;
 }
 
+// ─── Ajan döngüsü ─────────────────────────────────────────────────────────────
 async function runAgent(userText) {
-  conversationHistory.push({ role: 'user', content: userText });
-  while (conversationHistory.length > MAX_HISTORY) conversationHistory.shift();
-
-  const messages = [...conversationHistory];
+  const turn = [{ role: 'user', content: userText }];   // tur başarıyla biterse geçmişe işlenir; yarım kalan tur geçmişi bozmaz
 
   for (let round = 0; round < 8; round++) {
     let response;
     try {
-      response = await anthropic.messages.create(
-        {
-          model: MODEL,
-          max_tokens: 1024,
-          system: [
-            { type: 'text', text: buildStaticSystem(), cache_control: { type: 'ephemeral' } },
-            { type: 'text', text: buildDynamicContext() },
-          ],
-          tools: AGENT_TOOLS,
-          messages,
-        },
-        { headers: { 'anthropic-beta': 'prompt-caching-2024-07-31' } }
-      );
+      response = await anthropic.messages.create({
+        model: MODEL,
+        max_tokens: 1500,
+        system: [
+          { type: 'text', text: buildStaticSystem(), cache_control: { type: 'ephemeral' } },
+          { type: 'text', text: buildDynamicContext() },
+        ],
+        tools: AGENT_TOOLS,
+        messages: sanitizeMessages([...conversationHistory, ...turn]),
+      });
     } catch (e) {
       console.error('[AGENT] Claude hatası:', e.message);
-      send(`Üzgünüm ${USER_NAME}, bir hata oluştu. Tekrar dener misiniz? 🙏`);
+      await send(`Şu an Claude'a ulaşamadım, birazdan tekrar dener misin? 🙏`);
       return;
     }
 
-    const toolUses = response.content.filter(c => c.type === 'tool_use');
+    const content = normalizeBlocks(response.content);
+    const toolUses = content.filter(c => c.type === 'tool_use');
 
-    if (response.stop_reason === 'end_turn' || !toolUses.length) {
-      const finalText = response.content.filter(c => c.type === 'text').map(c => c.text).join('\n').trim();
-      if (finalText) {
-        // Send to Telegram always; also to WhatsApp if request came from WA
-        send(finalText);
-        if (_waCurrentJid && waModule) {
-          const ch = (process.env.WA_NOTIFY_CHANNEL || 'telegram').toLowerCase();
-          if (ch === 'whatsapp' || ch === 'both') {
-            waModule.sendWA(_waCurrentJid, finalText).catch(() => {});
-          }
-        }
-        conversationHistory.push({ role: 'assistant', content: response.content });
-        while (conversationHistory.length > MAX_HISTORY) conversationHistory.shift();
-        scheduleSaveHistory();
-      }
+    if (!toolUses.length || response.stop_reason !== 'tool_use') {
+      // Yarım kalmış (max_tokens ile kesilen) tool_use bloklarını geçmişe SOKMA: eşleşen tool_result olmaz ve geçmiş bozulur.
+      const textBlocks = content.filter(c => c.type === 'text');
+      const finalText  = textBlocks.map(c => c.text).join('\n').trim();
+      turn.push({ role: 'assistant', content: textBlocks.length ? textBlocks : [{ type: 'text', text: '👍' }] });
+      conversationHistory.push(...turn);
+      trimHistory();
+      scheduleSaveHistory();
+      await send(finalText || '👍');
       return;
     }
 
-    // Add assistant's tool-use message to history
-    messages.push({ role: 'assistant', content: response.content });
-    conversationHistory.push({ role: 'assistant', content: response.content });
-
-    // Execute tools and collect results
-    const toolResults = [];
-    for (const toolUse of toolUses) {
-      console.log(`[AGENT] Araç: ${toolUse.name}`, JSON.stringify(toolUse.input));
-      const result = await executeTool(toolUse.name, toolUse.input);
-      console.log(`[AGENT] Sonuç: ${result}`);
-      toolResults.push({ type: 'tool_result', tool_use_id: toolUse.id, content: result });
+    turn.push({ role: 'assistant', content });
+    const results = [];
+    for (const tu of toolUses) {
+      console.log(`[AGENT] Araç: ${tu.name}`, JSON.stringify(tu.input));
+      let result, isError = false;
+      try { result = await executeTool(tu.name, tu.input || {}); }
+      catch (e) { result = `Araç hatası: ${e.message}`; isError = true; console.error(`[AGENT] ${tu.name} hata:`, e); }
+      console.log(`[AGENT] Sonuç: ${String(result).split('\n')[0]}`);
+      results.push({ type: 'tool_result', tool_use_id: tu.id, content: String(result), ...(isError ? { is_error: true } : {}) });
     }
-
-    const toolResultMsg = { role: 'user', content: toolResults };
-    messages.push(toolResultMsg);
-    conversationHistory.push(toolResultMsg);
-    while (conversationHistory.length > MAX_HISTORY) conversationHistory.shift();
+    turn.push({ role: 'user', content: results });
   }
 
-  send(`Üzgünüm ${USER_NAME}, işlem tamamlanamadı. Tekrar dener misiniz?`);
+  await send('Bu işte takıldım, biraz daha net söyler misin? 🙏');
 }
 
-// ─── Scheduler (30s) ─────────────────────────────────────────────────────────
-setInterval(() => {
-  const now = nowHH();
+/** Kullanıcı mesajı → sıraya al → ajan. */
+function handleUserText(text) {
+  lastMessageAt = Date.now();
+  unansweredPings = 0;
+  return enqueue(() => withTyping(() => runAgent(text)).catch(async e => {
+    console.error('[MSG] Kritik hata:', e);
+    await send('Bir şey ters gitti, tekrar dener misin? 🙏');
+  }));
+}
 
-  for (const task of tasks.filter(t => t.status === 'pending')) {
-    // Pre-reminder
-    const preKey = `pre:${task.id}:${task.time}`;
-    if (!firedKeys.has(preKey) && now === addMins(task.time, -PRE_REMIND)) {
-      firedKeys.add(preKey);
-      send(`⏳ ${USER_NAME}, 5 dakika sonra: ${task.title} 🔔`);
-      console.log(`[PRE] ${task.title}`);
+// ─── Proaktif mesajlar (arkadaş katmanı) ─────────────────────────────────────
+const FALLBACKS = {
+  morning: () => pendingTasks().length ? `Günaydın ${USER()} ☀️\n\n${planText(pendingTasks(), 'Bugün şunlar var:')}` : `Günaydın ${USER()} ☀️ Bugün nasıl bir gün olsun?`,
+  evening: () => `${USER()}, bugün nasıl geçti?`,
+  silence: () => `${USER()}, ne yapıyorsun, her şey yolunda mı?`,
+};
+
+function proactiveAllowed(kind) {
+  const cfg = PROACTIVITY[setting('proactivity')] || PROACTIVITY.normal;
+  if (kind === 'morning' && !cfg.morning) return false;
+  if (kind === 'evening' && !cfg.evening) return false;
+  if (kind === 'silence' && !cfg.silenceMin) return false;
+  if (proactiveToday >= cfg.dailyCap) return false;
+  if (unansweredPings >= 3) return false;                          // cevap vermiyorsa bunaltma
+  if (inRange(nowHH(), setting('quiet_start'), setting('quiet_end'))) return false;
+  return true;
+}
+
+async function sendProactive(kind) {
+  let text = '';
+  try {
+    const r = await anthropic.messages.create({
+      model: kind === 'silence' ? FAST_MODEL : MODEL,
+      max_tokens: 400,
+      system: [
+        { type: 'text', text: buildStaticSystem(), cache_control: { type: 'ephemeral' } },
+        { type: 'text', text: buildDynamicContext() + `\n\n## Şimdiki görevin\n${PROACTIVE_HINTS[kind]}\nSadece göndereceğin mesajın metnini yaz; araç kullanma, açıklama ekleme.` },
+      ],
+      messages: [{ role: 'user', content: `(sistem: ${kind} proaktif mesajını şimdi yaz)` }],
+    });
+    text = r.content.filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
+  } catch (e) { console.error('[PROACTIVE] Claude hatası:', e.message); }
+  if (!text) text = FALLBACKS[kind]();
+
+  await send(text);
+  proactiveToday++;
+  unansweredPings++;
+  lastProactiveAt = Date.now();
+  // Bağlam için geçmişe işle (kullanıcı cevap verirse ne dendiğini bilsin)
+  conversationHistory.push({ role: 'assistant', content: [{ type: 'text', text }] });
+  trimHistory();
+  scheduleSaveHistory();
+
+  if (kind === 'evening') offerTomorrowReschedule();
+  console.log(`[PROACTIVE] ${kind} gönderildi.`);
+}
+
+function offerTomorrowReschedule() {
+  const pending = pendingTasks();
+  if (!pending.length) return;
+  pendingAnalysisReschedule = pending.map(t => ({ title: t.title, time: t.time }));
+  send(`Bitmeyen ${pending.length} iş var:\n${pending.map(t => `• ${t.time} — ${t.title}`).join('\n')}\n\nYarına aynı saatlerde ekleyeyim mi? (evet / hayır)`);
+}
+
+/** "Her gece analiz yap" gibi kullanıcı tanımlı zamanlama (set_schedule). */
+async function runDailyAnalysis() {
+  await sendProactiveForced('evening');
+}
+async function sendProactiveForced(kind) {
+  const saved = proactiveToday;
+  proactiveToday = -999;           // limitleri atla (kullanıcı özellikle istedi)
+  try { await sendProactive(kind); } finally { proactiveToday = saved + 1; }
+}
+
+// ─── Zamanlayıcı (tek döngü) ──────────────────────────────────────────────────
+let ticking = false;
+
+async function tick() {
+  if (ticking) return;
+  ticking = true;
+  try {
+    const date = todayStr();
+    const now  = nowHH();
+
+    // 1) Gün değişimi: dünün durumunu temizle, bugünün görevlerini DB'den yükle
+    if (date !== currentDate) {
+      console.log(`[TICK] Gün değişti: ${currentDate} → ${date}`);
+      currentDate = date;
+      firedKeys.clear();
+      tasks = [];
+      pendingReschedule = null; pendingDeleteIds = []; pendingAnalysisReschedule = null;
+      proactiveToday = 0;
+      await refreshTasksFromDb();
+      await refreshCalendar();
     }
 
-    // Task fire
-    const fireKey = `fire:${task.id}:${task.time}`;
-    if (!firedKeys.has(fireKey) && now === task.time) {
-      firedKeys.add(fireKey);
-      console.log(`[FIRE] ${task.title} (${task.time})`);
-      fireTask(task);
-    }
-  }
-}, 30_000);
-
-// ─── Callback handler ─────────────────────────────────────────────────────────
-bot.on('callback_query', async query => {
-  await bot.answerCallbackQuery(query.id);
-  const data = query.data;
-
-  // ── WhatsApp task confirmation ─────────────────────────────────────────────
-  if (data.startsWith('WA_CONFIRM:')) {
-    if (data === 'WA_CONFIRM:yes' && _pendingWATaskConfirm) {
-      const { jid, title, time } = _pendingWATaskConfirm;
-      if (slotTaken(time)) {
-        send(`❌ ${time} saatinde zaten başka bir görev var.`);
-        waModule?.sendWA(jid, `❌ ${time} saatinde başka görev var.`).catch(() => {});
-      } else if (tasks.filter(x => x.status === 'pending').length >= MAX_TASKS) {
-        send('❌ Görev limiti doldu.');
-      } else {
-        const task = addTask(title, time);
-        send(`✅ WhatsApp görevi eklendi: ${task.time} — ${task.title}`);
-        waModule?.sendWA(jid, `✅ Görev eklendi: ${task.time} — ${task.title}`).catch(() => {});
+    // 2) Görev hatırlatmaları (kaçırılan en fazla 2 dk geriye bakar)
+    for (const task of tasks.filter(t => t.status === 'pending')) {
+      const preKey  = `pre:${date}:${task.id}:${task.time}`;
+      const fireKey = `fire:${date}:${task.id}:${task.time}`;
+      const pre = addMins(task.time, -PRE_REMIND);
+      if (!firedKeys.has(preKey) && toMinutes(task.time) > toMinutes(now) && withinAfter(now, pre, 1)) {
+        firedKeys.add(preKey);
+        send(`⏳ ${USER()}, 5 dk sonra: ${task.title}`);
       }
-    } else if (_pendingWATaskConfirm) {
-      send('❌ WhatsApp görevi eklenmedi.');
-      waModule?.sendWA(_pendingWATaskConfirm.jid, '❌ Görev eklenmedi.').catch(() => {});
+      if (!firedKeys.has(fireKey) && withinAfter(now, task.time, 2)) {
+        firedKeys.add(fireKey);
+        console.log(`[FIRE] ${task.title} (${task.time})`);
+        fireTask(task);
+      }
     }
-    _pendingWATaskConfirm = null;
-    return;
-  }
 
-  // ── Student follow-up quick-send ──────────────────────────────────────────
-  if (data.startsWith('SEND_STUDENT:')) {
-    const btnId   = data.slice('SEND_STUDENT:'.length);
-    const pending = _pendingStudentMsgs.get(btnId);
-    if (!pending) { send('❌ Bu buton artık geçerli değil.'); return; }
-    if (!waModule) { send('❌ WhatsApp aktif değil.'); return; }
-    const { connected } = waModule.getWAStatus();
-    if (!connected) { send('❌ WhatsApp bağlı değil.'); return; }
-    try {
-      await waModule.sendWA(pending.phone, pending.draft);
-      send(`✅ *${pending.name}*'e mesaj gönderildi:\n_${pending.draft}_`);
-      _pendingStudentMsgs.delete(btnId);
-    } catch (e) {
-      send(`❌ Gönderilemedi: ${e.message}`);
+    // 3) Proaktif mesajlar
+    if (pendingReschedule && Date.now() - pendingReschedule.at > 30 * 60 * 1000) pendingReschedule = null;
+
+    for (const kind of ['morning', 'evening']) {
+      const key = `${kind}:${date}`;
+      if (!firedKeys.has(key) && withinAfter(now, setting(`${kind}_time`), 90)) {
+        firedKeys.add(key);                         // izin olmasa da işaretle: aynı gün tekrar denenmesin
+        if (proactiveAllowed(kind)) await enqueue(() => sendProactive(kind));
+      }
     }
-    return;
+
+    const cfg = PROACTIVITY[setting('proactivity')] || PROACTIVITY.normal;
+    if (cfg.silenceMin) {
+      const quietFor = (Date.now() - Math.max(lastMessageAt, lastProactiveAt)) / 60000;
+      if (quietFor >= cfg.silenceMin && proactiveAllowed('silence')) await enqueue(() => sendProactive('silence'));
+    }
+
+    // 4) Periyodik tazeleme (5 dk)
+    if (Date.now() - lastRefreshAt > 5 * 60 * 1000) {
+      lastRefreshAt = Date.now();
+      await Promise.all([refreshMemory(), refreshTasksFromDb(), refreshRoutines()]);
+      if (Date.now() - lastCalendarAt > 60 * 60 * 1000) await refreshCalendar();
+    }
+  } catch (e) {
+    console.error('[TICK] hata:', e);
+  } finally {
+    ticking = false;
   }
+}
+let lastRefreshAt = Date.now();
+let lastCalendarAt = 0;
+
+// ─── DB'den tazeleme ──────────────────────────────────────────────────────────
+async function refreshTasksFromDb() {
+  if (db.inflight() > 0) return false;                 // yazma sürerken ezme
+  const rows = await db.getTasks(todayStr());
+  if (!rows) return false;
+  const byId = new Map(rows.map(r => [r.id, r]));
+  for (const r of rows) {
+    const local = tasks.find(t => t.id === r.id);
+    if (local) { local.title = r.title; local.time = r.time; local.status = r.status || 'pending'; local.synced = true; }
+    else tasks.push({ id: r.id, title: r.title, time: r.time, status: r.status || 'pending', synced: true });
+  }
+  tasks = tasks.filter(t => byId.has(t.id) || !t.synced);   // web'den silinenleri düşür, henüz yazılmamışları koru
+  return true;
+}
+
+async function refreshMemory() {
+  const m = await db.getMemory();
+  if (!m) return false;
+  mem = {
+    names:    { assistantName: (m.names && m.names.assistantName) || mem.names.assistantName, userName: (m.names && m.names.userName) || mem.names.userName },
+    persona:  m.persona  || {},
+    settings: m.settings || {},
+    facts:    Array.isArray(m.facts) ? m.facts : [],
+    weekly:   m.weekly   || {},
+    schedules: Array.isArray(m.schedules) ? m.schedules : [],
+  };
+  mem.schedules.forEach(registerSchedule);
+  return true;
+}
+
+async function refreshRoutines() {
+  const rows = await db.getRoutines();
+  if (!rows) return false;
+  routines = rows;
+  routines.filter(r => r.time).forEach(r => registerSchedule({ time: r.time, action: 'routine', text: r.text, description: r.text }));
+  return true;
+}
+
+async function refreshCalendar() {
+  lastCalendarAt = Date.now();
+  const ev = await db.getCalendarEvents(todayStr());
+  calendarCache = {
+    date: todayStr(),
+    events: Array.isArray(ev) ? ev.map(e => `${e.allDay ? 'Tüm gün' : e.start} — ${e.title}`) : [],
+  };
+}
+
+// ─── Kullanıcı tanımlı cron'lar (rutin / günlük analiz) ──────────────────────
+const registeredSchedules = new Set();
+function registerSchedule(s) {
+  const key = `${s.action}@${s.time}@${s.text || ''}`;      // eski sürümde key'de metin yoktu: aynı saatteki 2. rutin hiç kurulmuyordu
+  if (registeredSchedules.has(key)) return;
+  registeredSchedules.add(key);
+  const [h, m] = s.time.split(':').map(Number);
+
+  cron.schedule(`${m} ${h} * * *`, () => {
+    if (s.action === 'daily_analysis') {
+      if (!mem.schedules.some(x => x.action === s.action && x.time === s.time)) return;     // silinmişse çalışma
+      runDailyAnalysis().catch(e => console.error('[CRON] analiz hatası:', e.message));
+    } else if (s.action === 'routine') {
+      if (!routines.some(r => r.text === s.text && r.time === s.time)) return;              // web'den silinmişse çalışma
+      handleUserText(`[Otomatik rutin tetiklendi — yeni kayıt oluşturma, sadece şimdi yap]: ${s.text}`);
+    }
+  }, { timezone: TZ });
+  console.log(`[CRON] Kuruldu: ${s.description || s.text} (${s.time})`);
+}
+
+// ─── Fotoğraf & ses ───────────────────────────────────────────────────────────
+function httpGetBuffer(url) {
+  return new Promise((resolve, reject) => {
+    https.get(url, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => resolve(Buffer.concat(chunks)));
+      res.on('error', reject);
+    }).on('error', reject);
+  });
+}
+
+async function transcribeVoice(fileId) {
+  const GROQ_KEY = process.env.GROQ_API_KEY;
+  if (!GROQ_KEY) return null;
+  const audio = await httpGetBuffer(await bot.getFileLink(fileId));
+  const boundary = '----FormBoundary' + Date.now();
+  const body = Buffer.concat([
+    Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="voice.ogg"\r\nContent-Type: audio/ogg\r\n\r\n`),
+    audio,
+    Buffer.from(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\nwhisper-large-v3-turbo\r\n`),
+    Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="language"\r\n\r\ntr\r\n`),
+    Buffer.from(`--${boundary}--\r\n`),
+  ]);
+  return new Promise((resolve, reject) => {
+    const req = https.request({
+      hostname: 'api.groq.com', path: '/openai/v1/audio/transcriptions', method: 'POST',
+      headers: { Authorization: `Bearer ${GROQ_KEY}`, 'Content-Type': `multipart/form-data; boundary=${boundary}`, 'Content-Length': body.length },
+    }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString()).text || null); } catch { resolve(null); } });
+    });
+    req.on('error', reject);
+    req.write(body); req.end();
+  });
+}
+
+async function extractTasksFromPhoto(buffer, caption) {
+  try {
+    const r = await anthropic.messages.create({
+      model: MODEL, max_tokens: 1024,
+      system: 'Görselden görevleri çıkar. Saatler varsa al. SADECE JSON döndür: [{"title":"görev","time":"HH:MM veya null"}]',
+      messages: [{ role: 'user', content: [
+        { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: buffer.toString('base64') } },
+        { type: 'text', text: caption ? `Açıklama: "${caption}"\nGörevleri çıkar.` : 'Görevleri çıkar.' },
+      ] }],
+    });
+    const match = r.content.filter(b => b.type === 'text').map(b => b.text).join('').match(/\[[\s\S]*\]/);
+    if (match) return JSON.parse(match[0]).filter(i => i.title);
+  } catch (e) { console.error('[VISION]', e.message); }
+  return [];
+}
+
+async function handlePhoto(msg) {
+  await send('⏳ Fotoğrafa bakıyorum...');
+  let buffer;
+  try { buffer = await httpGetBuffer(await bot.getFileLink(msg.photo[msg.photo.length - 1].file_id)); }
+  catch { await send('❌ Fotoğraf indirilemedi.'); return; }
+
+  const items = await extractTasksFromPhoto(buffer, (msg.caption || '').trim());
+  if (!items.length) { await send('Fotoğrafta görev bulamadım.'); return; }
+
+  const added = [];
+  for (const item of items.filter(i => parseTime(i.time))) added.push(addTask(item.title, parseTime(item.time)));
+  const noTime = items.filter(i => !parseTime(i.time));
+  if (noTime.length) {
+    const plan = await generateDailyPlan(noTime.map(i => i.title).join(', '));
+    for (const b of plan || []) {
+      const t = parseTime(b.time);
+      if (t && !slotTaken(t)) added.push(addTask(b.title, t));
+    }
+  }
+  await send(added.length ? '✅ Ekledim:\n' + added.map(t => `${t.time} — ${t.title}`).join('\n') : 'Görev ekleyemedim.');
+}
+
+// ─── Telegram olayları ────────────────────────────────────────────────────────
+const fromOwner = msg => String(msg.chat.id) === String(CHAT_ID);
+
+bot.on('callback_query', async query => {
+  bot.answerCallbackQuery(query.id).catch(() => {});
+  if (!query.message || String(query.message.chat.id) !== String(CHAT_ID)) return;
+  const data = query.data || '';
+  lastMessageAt = Date.now(); unansweredPings = 0;
 
   if (data.startsWith('DONE:')) {
     const task = tasks.find(t => t.id === data.slice(5));
     if (task) {
-      task.status = 'done';
-      pendingReschedule = null;
-      dbAdapter?.updateTaskStatus(task.id, 'done');
-      send(`✅ Süper ${USER_NAME}, aferin! 🎉\n${task.title} tamamlandı.`);
-      console.log(`[DONE] ${task.title}`);
+      task.status = 'done'; pendingReschedule = null;
+      db.updateTaskStatus(task.id, 'done');
+      send(`✅ Güzel, ${task.title} tamam 🎉`);
     }
-    return;
-  }
-
-  if (data.startsWith('NOTDONE:')) {
-    const taskId = data.slice(8);
-    const task   = tasks.find(t => t.id === taskId);
+  } else if (data.startsWith('NOTDONE:')) {
+    const task = tasks.find(t => t.id === data.slice(8));
     if (task) {
-      pendingReschedule = task.id;
-      // Check habit streak break
-      const habitResult = updateHabitStreak(task.title, false);
-      if (habitResult?.broken) {
-        send(habitMilestoneMsg(habitResult).trim());
-      }
-      // Smart postpone: 3 options
-      bot.sendMessage(CHAT_ID,
-        `Sorun değil ${USER_NAME} 😊\n\n📌 ${task.title}\n\nNe yapalım?`,
-        {
-          reply_markup: {
-            inline_keyboard: [
-              [
-                { text: '🕐 2 saat sonra',    callback_data: `POSTPONE:2h:${taskId}` },
-                { text: '🌙 Yarına',           callback_data: `POSTPONE:tomorrow:${taskId}` },
-              ],
-              [{ text: '📝 Neden erteledin?', callback_data: `POSTPONE:reason:${taskId}` }],
-            ],
-          },
-        }
-      );
+      pendingReschedule = { id: task.id, at: Date.now() };
+      send('Sorun değil 😊 Ne zamana alalım?');
     }
-    return;
-  }
-
-  // ── Smart postpone actions ─────────────────────────────────────────────────
-  if (data.startsWith('POSTPONE:')) {
-    const [, action, ...rest] = data.split(':');
-    const taskId = rest.join(':');
-    const task   = tasks.find(t => t.id === taskId);
-
-    if (action === '2h') {
-      if (task) {
-        const newTime = addMins(task.time, 120);
-        if (!slotTaken(newTime)) {
-          const old = task.time;
-          firedKeys.delete(`fire:${task.id}:${old}`);
-          firedKeys.delete(`pre:${task.id}:${old}`);
-          task.time = newTime;
-          dbAdapter?.syncTask(task);
-          recordDailyPostponed(task.title);
-          pendingReschedule = null;
-          send(`⏰ "${task.title}" → ${newTime} saatine taşındı.`);
-          console.log(`[POSTPONE] 2h: ${task.title} → ${newTime}`);
-        } else {
-          send(`❌ ${newTime} saatinde başka görev var. Farklı bir saat yazın:`);
-        }
-      }
-      return;
-    }
-
-    if (action === 'tomorrow') {
-      if (task) {
-        const tomorrow    = new Date();
-        tomorrow.setDate(tomorrow.getDate() + 1);
-        const tomorrowStr = tomorrow.toLocaleDateString('sv-SE', { timeZone: TZ });
-        const newId       = `t${idCounter++}`;
-        dbAdapter?.syncTask({ id: newId, title: task.title, time: task.time, status: 'pending', ...(task.project ? { project: task.project } : {}) }, tomorrowStr);
-        task.status = 'done'; // mark as handled today (not re-shown tonight)
-        dbAdapter?.updateTaskStatus(task.id, 'done');
-        pendingReschedule = null;
-        recordDailyPostponed(task.title);
-        send(`🌙 "${task.title}" yarına (${task.time}) taşındı.`);
-        console.log(`[POSTPONE] tomorrow: ${task.title}`);
-      }
-      return;
-    }
-
-    if (action === 'reason') {
-      if (task) {
-        bot.sendMessage(CHAT_ID, `"${task.title}" için neden erteliyorsunuz?`, {
-          reply_markup: {
-            inline_keyboard: [
-              [
-                { text: '⏰ Zamanım olmadı',    callback_data: `REASON:time:${taskId}` },
-                { text: '😴 Yorgunum',           callback_data: `REASON:tired:${taskId}` },
-              ],
-              [
-                { text: '🔄 Önceliğim değişti', callback_data: `REASON:priority:${taskId}` },
-                { text: '💭 Diğer',              callback_data: `REASON:other:${taskId}` },
-              ],
-            ],
-          },
-        });
-      }
-      return;
-    }
-  }
-
-  // ── Postpone reason logging ────────────────────────────────────────────────
-  if (data.startsWith('REASON:')) {
-    const [, reason, ...rest] = data.split(':');
-    const taskId  = rest.join(':');
-    const task    = tasks.find(t => t.id === taskId);
-    const REASON_MAP = { time: 'Zamanım olmadı', tired: 'Yorgunluk', priority: 'Öncelik değişimi', other: 'Diğer' };
-    const reasonText = REASON_MAP[reason] || reason;
-
-    const mem = loadMemory();
-    if (!mem.postpone_reasons) mem.postpone_reasons = [];
-    mem.postpone_reasons.push({
-      task: task?.title || taskId,
-      reason: reasonText,
-      date: todayISO(),
-    });
-    if (mem.postpone_reasons.length > 50) mem.postpone_reasons = mem.postpone_reasons.slice(-50);
-    saveMemory(mem);
-
-    if (task) pendingReschedule = task.id;
-    send(`📝 Neden kaydedildi: "${reasonText}".\n${task ? 'Kaça taşıyalım? Saati yazın.' : ''}`);
-    console.log(`[REASON] ${task?.title || taskId}: ${reasonText}`);
-    return;
   }
 });
 
-// ─── Photo handler ────────────────────────────────────────────────────────────
-bot.on('photo', async msg => {
-  if (String(msg.chat.id) !== String(CHAT_ID)) return;
-  await handlePhoto(msg);
+bot.on('photo', msg => {
+  if (!fromOwner(msg)) return;
+  lastMessageAt = Date.now(); unansweredPings = 0;
+  enqueue(() => withTyping(() => handlePhoto(msg))).catch(() => {});
 });
 
-// ─── Voice handler ────────────────────────────────────────────────────────────
-bot.on('voice', async msg => {
-  if (String(msg.chat.id) !== String(CHAT_ID)) return;
-  send('🎙️ Ses mesajı alındı, çevriliyor...');
-  const text = await transcribeVoice(msg.voice.file_id);
-  if (!text) {
-    send('⚠️ Ses mesajı çevrilemedi. GROQ_API_KEY ayarlı mı?');
-    return;
-  }
-  send(`📝 Anladım: "${text}"`);
-  lastMessageAt   = Date.now();
-  inactivityFired = false;
-  await runAgent(text);
+bot.on('voice', msg => {
+  if (!fromOwner(msg)) return;
+  enqueue(async () => {
+    const text = await transcribeVoice(msg.voice.file_id).catch(() => null);
+    if (!text) { await send('Ses mesajını çeviremedim 😕 (GROQ_API_KEY ayarlı mı?)'); return; }
+    await send(`📝 "${text}"`);
+    await handleUserText(text);
+  }).catch(() => {});
 });
 
-// ─── Message handler ──────────────────────────────────────────────────────────
-bot.on('message', async msg => {
-  if (String(msg.chat.id) !== String(CHAT_ID)) return;
-  if (msg.photo) return;
-  if (msg.voice) return;
+const YES = /^(evet|e|yes|ok|tamam|ekle|ekleyin|ekleyiver|sil|onayla)$/;
+const NO  = /^(hayır|hayir|h|no|vazgeç|vazgec|istemiyorum|iptal)$/;
 
+bot.on('message', msg => {
+  if (!fromOwner(msg) || msg.photo || msg.voice) return;
   const text = (msg.text || '').trim();
   if (!text) return;
+  console.log(`[MSG] "${text.slice(0, 80)}"`);
+  lastMessageAt = Date.now(); unansweredPings = 0;
 
-  console.log(`[MSG] "${text}"`);
+  const lower = text.toLowerCase();
 
-  // Reset inactivity on every message
-  lastMessageAt   = Date.now();
-  inactivityFired = false;
-
-  // ── Analysis reschedule intercept ─────────────────────────────────────────
+  // Akşam: bitmeyenleri yarına ekle onayı
   if (pendingAnalysisReschedule) {
-    const lower = text.toLowerCase().trim();
-    if (/^(evet|yes|ok|tamam|ekle|ekleyin|ekleyiver)$/.test(lower)) {
-      const tomorrow = new Date();
-      tomorrow.setDate(tomorrow.getDate() + 1);
-      const tomorrowStr = tomorrow.toISOString().split('T')[0];
-      const added = [];
-      for (const t of pendingAnalysisReschedule) {
-        const newId = `t${idCounter++}`;
-        dbAdapter?.syncTask({ id: newId, title: t.title, time: t.time, status: 'pending' }, tomorrowStr);
-        added.push(t);
-      }
+    if (YES.test(lower)) {
+      const list = pendingAnalysisReschedule;
       pendingAnalysisReschedule = null;
-      send(`✅ ${added.length} görev yarına eklendi:\n${added.map(t => `• ${t.time} — ${t.title}`).join('\n')}`);
-      return;
-    } else if (/^(hayır|hayir|no|vazgeç|vazgec|istemiyorum)$/.test(lower)) {
-      pendingAnalysisReschedule = null;
-      send(`Tamam ${USER_NAME}, eklemedim. İyi geceler! 🌙`);
+      const tomorrow = addDays(todayStr(), 1);
+      Promise.all(list.map(t => db.syncTask({ id: newId(), title: t.title, time: t.time, status: 'pending' }, tomorrow)))
+        .then(r => send(r.every(Boolean)
+          ? `✅ ${list.length} iş yarına eklendi:\n${list.map(t => `• ${t.time} — ${t.title}`).join('\n')}`
+          : '⚠️ Bazıları eklenemedi, tekrar dener misin?'));
       return;
     }
-    // Unrelated message — clear state and process normally
+    if (NO.test(lower)) { pendingAnalysisReschedule = null; send('Tamam, eklemedim. İyi geceler 🌙'); return; }
     pendingAnalysisReschedule = null;
   }
 
-  // ── Delete confirmation intercept ──────────────────────────────────────────
-  if (pendingDeleteIds.length > 0) {
-    const lower = text.toLowerCase().trim();
-    if (/^(evet|yes|ok|tamam|sil|onayla)$/.test(lower)) {
-      const deleted = tasks.filter(t => pendingDeleteIds.includes(t.id));
-      tasks = tasks.filter(t => !pendingDeleteIds.includes(t.id));
+  // Silme onayı
+  if (pendingDeleteIds.length) {
+    if (YES.test(lower)) {
+      const removed = removeTasks(pendingDeleteIds);
       pendingDeleteIds = [];
-      send(`🗑 Silindi ${USER_NAME}:\n` + deleted.map(t => `• ${t.time} — ${t.title}`).join('\n'));
+      send(`🗑 Sildim:\n${removed.map(t => `• ${t.time} — ${t.title}`).join('\n')}`);
       return;
-    } else if (/^(hayır|hayir|no|vazgeç|vazgec|iptal)$/.test(lower)) {
-      pendingDeleteIds = [];
-      send(`✅ Tamam ${USER_NAME}, iptal edilmedi.`);
-      return;
-    } else {
-      // Unrelated message — clear confirm state and process normally
-      pendingDeleteIds = [];
     }
+    if (NO.test(lower)) { pendingDeleteIds = []; send('Tamam, dokunmadım 👍'); return; }
+    pendingDeleteIds = [];
   }
 
-  try {
-    await runAgent(text);
-  } catch (err) {
-    console.error('[MSG] Kritik hata:', err.message);
-    send(`Üzgünüm ${USER_NAME}, bir hata oluştu. Tekrar dener misiniz? 🙏`);
-  }
+  handleUserText(text);
 });
 
-// ─── Global error guards (prevent silent crashes) ─────────────────────────────
-process.on('unhandledRejection', (reason) => {
-  console.error('[UNCAUGHT] unhandledRejection:', reason);
-});
-process.on('uncaughtException', (err) => {
-  console.error('[UNCAUGHT] uncaughtException:', err.message);
-});
+// ─── Güvenlik ağları ──────────────────────────────────────────────────────────
+process.on('unhandledRejection', r => console.error('[UNCAUGHT] unhandledRejection:', r));
+process.on('uncaughtException',  e => console.error('[UNCAUGHT] uncaughtException:', e && e.stack || e));
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, async () => {
+    console.log(`[SYS] ${sig} — kapanıyor.`);
+    clearTimeout(_historyTimer);
+    try { await db.saveConversationHistory(conversationHistory); } catch { /* yoksay */ }
+    try { await bot.stopPolling(); } catch { /* yoksay */ }
+    process.exit(0);
+  });
+}
 
-// ─── Stdin command listener (from web app / bot-manager) ──────────────────────
-const readline = require('readline');
-const rl = readline.createInterface({ input: process.stdin, terminal: false });
-rl.on('line', async (line) => {
-  const cmd = line.trim();
-  if (cmd === 'WA_CONNECT') {
-    console.log('[CMD] WA_CONNECT alındı.');
-    if (!waModule) {
-      waModule = (() => { try { return require('./whatsapp'); } catch (e) { console.warn('[WA] whatsapp.js yüklenemedi:', e.message); return null; } })();
-    }
-    if (waModule) {
-      waModule.reconnectWA().catch(e => console.error('[CMD] WA_CONNECT hatası:', e.message));
-    }
-  } else if (cmd === 'WA_DISCONNECT') {
-    console.log('[CMD] WA_DISCONNECT alındı.');
-    if (waModule) {
-      waModule.disconnectWA().catch(e => console.error('[CMD] WA_DISCONNECT hatası:', e.message));
-    }
+// ─── Başlangıç ────────────────────────────────────────────────────────────────
+async function start() {
+  console.log('[SYS] Başlatılıyor…', `${todayStr()} ${nowHH()} ${TZ}`);
+
+  await refreshMemory();
+  await refreshTasksFromDb();
+  await refreshRoutines();
+  await refreshCalendar();
+
+  const hist = await db.getConversationHistory();
+  conversationHistory.push(...hist);
+  trimHistory();
+  console.log(`[SYS] ${tasks.length} görev, ${routines.length} rutin, ${mem.facts.length} hafıza maddesi, ${conversationHistory.length} mesaj geçmişi yüklendi.`);
+
+  setInterval(tick, 20_000);
+  tick();
+
+  // İlk tanışma: hafıza ve geçmiş boşsa ve daha önce tanışılmadıysa
+  const onboarded = mem.settings.onboarded === '1';
+  if (!onboarded && !mem.facts.length && !conversationHistory.length) {
+    await send(
+`Selam ${USER()}! 👋 Ben ${ASSISTANT()}.
+
+Görevlerini, planını ve hatırlatmalarını ben hallederim — ama bir yandan da seni tanımak, hayatında neler olduğunu bilmek istiyorum ki sadece bir liste okuyan biri olmayayım.
+
+İstediğin yerden başla: ne iş yapıyorsun, günün genelde nasıl geçiyor, şu sıralar seni en çok ne meşgul ediyor? Detaya girmen gerekmiyor, kısa kısa anlat yeter 🙂`);
+    db.putMemory('setting', 'onboarded', '1');
   }
-});
+  // Yeniden başlatmada artık "Merhaba" spam'i yok; sessizce devam eder.
+}
 
-// ─── Cron: 08:00 — smart morning briefing ────────────────────────────────────
-cron.schedule('0 8 * * *', async () => {
-  console.log('[CRON] 08:00 akıllı brifing başlatılıyor...');
-  try {
-    const dayName   = DAY_LABELS[todayDayIndex()] || '';
-    const mem       = loadMemory();
-    const dayItems  = mem.weekly_schedule[todayKey()] || [];
-    const pending   = pendingTasks();
-
-    // Weather
-    const weather   = await getWeather();
-    const weatherTxt = weather
-      ? `${weather.desc}, ${weather.temp}°C, rüzgar ${weather.wind} km/s`
-      : 'hava durumu alınamadı';
-
-    // Stats
-    const today     = todayISO();
-    const yesterday = new Date(new Date(today).getTime() - 86400000).toISOString().split('T')[0];
-    const ystStats  = getStatsForDate(yesterday);
-    const ystTotal  = ystStats.done + ystStats.skipped;
-    const ystRate   = ystTotal ? Math.round(ystStats.done / ystTotal * 100) : null;
-    const weekly    = getWeeklyStats();
-
-    // Postpone warnings
-    const patterns  = mem.postpone_patterns || {};
-    const topPostpone = Object.entries(patterns)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 3)
-      .map(([k, v]) => `${k} (${v}x)`)
-      .join(', ');
-
-    // Active habit streaks
-    const habits    = mem.habits || {};
-    const activeStreaks = Object.entries(habits)
-      .filter(([, h]) => h.streak > 0)
-      .map(([name, h]) => `${name}: ${h.streak} gün`)
-      .join(', ');
-
-    // Build context for Claude
-    const contextLines = [
-      `Bugün: ${dayName}`,
-      `Hava: ${weatherTxt}`,
-      ystRate !== null ? `Dün tamamlama: %${ystRate} (${ystStats.done}/${ystTotal})` : 'Dün: veri yok',
-      `Bu hafta ortalama: %${weekly.rate} (${weekly.done} görev tamamlandı)`,
-    ];
-    if (topPostpone)    contextLines.push(`En çok ertelenen: ${topPostpone}`);
-    if (activeStreaks)  contextLines.push(`Aktif seriler: ${activeStreaks}`);
-    if (dayItems.length) contextLines.push(`Hafıza: ${dayItems.join(', ')}`);
-    if (pending.length) {
-      contextLines.push(`\nBugünkü ${pending.length} görev:`);
-      pending.forEach(t => contextLines.push(`  ${t.time} — ${t.title}`));
-    } else {
-      contextLines.push('Bugün henüz görev yok.');
-    }
-
-    let briefing;
-    try {
-      const r = await anthropic.messages.create({
-        model: MODEL, max_tokens: 400,
-        system: `Sen ${ASSISTANT_NAME}, ${USER_NAME}'in kişisel asistanısın. Sabah brifing mesajı yaz: kısa (3-4 cümle), samimi, motive edici. İstatistiklere ve hava durumuna göre özelleştir. Türkçe yaz.`,
-        messages: [{
-          role: 'user',
-          content: contextLines.join('\n') + '\n\nBu bilgileri kullanarak kişiselleştirilmiş, motive edici bir sabah mesajı yaz.',
-        }],
-      });
-      briefing = r.content[0].text.trim();
-    } catch {
-      briefing = `Günaydın ${USER_NAME}! ${weatherTxt}. ${pending.length ? `Bugün ${pending.length} görevin var.` : 'Henüz görev eklenmemiş.'}`;
-    }
-
-    const lines = [`🌅 *Günaydın, ${USER_NAME}!*\n`, briefing];
-    if (pending.length) {
-      lines.push(`\n📋 *Bugünkü görevler:*`);
-      pending.forEach(t => lines.push(`⏳ ${t.time} — ${t.title}`));
-    }
-
-    notifyAll(lines.join('\n'));
-    console.log('[CRON] 08:00 brifing gönderildi.');
-
-    // ── Student follow-up analysis (runs after main briefing) ──────────────
-    if (studentsModule) {
-      try {
-        const summary = studentsModule.getMorningSummary();
-        if (summary && (summary.critical.length + summary.warning.length) > 0) {
-          const needAttention = [...summary.critical, ...summary.warning].slice(0, 8);
-
-          // Ask Claude to draft a personal WA message for each student
-          const studentContext = needAttention.map(s =>
-            `- ${s.name}${s.group ? ` (${s.group})` : ''}: ${s.daysSilent === 999 ? 'hiç mesaj atmadı' : `${s.daysSilent} gündür sessiz`}${s.lastMessage ? `, son yazdığı: "${s.lastMessage.slice(0, 80)}"` : ''}`
-          ).join('\n');
-
-          let drafts = [];
-          try {
-            const r = await anthropic.messages.create({
-              model: MODEL, max_tokens: 600,
-              system: `Sen ${ASSISTANT_NAME}, bir mentörün asistanısın. Her öğrenci için kısa, samimi, Türkçe bir WhatsApp mesajı taslağı yaz. Mentörün adı ${USER_NAME}. Mesajlar 1-2 cümle, doğal ve sıcak olmalı. SADECE JSON döndür: [{"name":"...","draft":"..."}]`,
-              messages: [{
-                role: 'user',
-                content: `Aşağıdaki öğrenciler için takip mesajı taslağı yaz:\n${studentContext}`,
-              }],
-            });
-            const raw = r.content[0].text.trim().replace(/^```json\n?/, '').replace(/\n?```$/, '');
-            drafts = JSON.parse(raw);
-          } catch {
-            drafts = needAttention.map(s => ({
-              name:  s.name,
-              draft: `Merhaba ${s.name.split(' ')[0]}! Nasıl gidiyorsun? Bir süredir görüşemedik.`,
-            }));
-          }
-
-          // Build Telegram message with inline [Gönder] buttons
-          const studentLines = [`\n📚 *${needAttention.length} öğrenci takip gerekiyor:*\n`];
-          const keyboard     = [];
-
-          for (let i = 0; i < drafts.length; i++) {
-            const s     = needAttention[i];
-            const draft = (drafts[i]?.draft || `Merhaba ${s.name.split(' ')[0]}, nasılsın?`);
-            const days  = s.daysSilent === 999 ? 'hiç aktif olmadı' : `${s.daysSilent}g sessiz`;
-            const flag  = s.flag === 'critical' ? '🔴' : '🟠';
-
-            studentLines.push(`${flag} *${s.name}* — ${days}`);
-            studentLines.push(`_"${draft}"_`);
-
-            // Store draft in Map with short ID (Telegram callback_data max 64 bytes)
-            const btnId = `sm${Date.now()}_${i}`;
-            _pendingStudentMsgs.set(btnId, { phone: s.phone, name: s.name, draft });
-            keyboard.push([{ text: `📨 ${s.name.split(' ')[0]}'e Gönder`, callback_data: `SEND_STUDENT:${btnId}` }]);
-          }
-
-          if (summary.total > 0) {
-            studentLines.push(`\n_Toplam ${summary.total} öğrenci · ${summary.active.length} aktif · ${summary.critical.length + summary.warning.length} takip gerekli_`);
-          }
-
-          bot.sendMessage(CHAT_ID, studentLines.join('\n'), {
-            parse_mode: 'Markdown',
-            reply_markup: { inline_keyboard: keyboard },
-          });
-          console.log(`[CRON] ${needAttention.length} öğrenci takip mesajı gönderildi.`);
-        }
-      } catch (e) {
-        console.error('[CRON] Öğrenci analizi hatası:', e.message);
-      }
-    }
-  } catch (e) {
-    console.error('[CRON] 08:00 brifing hatası:', e.message);
-  }
-}, { timezone: TZ });
-
-// ─── Cron: 11:00 — email summary ─────────────────────────────────────────────
-cron.schedule('0 11 * * *', () => {
-  console.log('[CRON] 11:00 e-posta özeti başlatılıyor...');
-  runAgent('E-postalarımı analiz et, önemli ve aksiyon gerektirenleri özetle.')
-    .catch(e => console.error('[CRON] 11:00 e-posta hatası:', e.message));
-}, { timezone: TZ });
-
-// ─── Cron: Pazar 21:00 — weekly summary ──────────────────────────────────────
-cron.schedule('0 21 * * 0', async () => {
-  console.log('[CRON] Pazar 21:00 haftalık özet başlatılıyor...');
-  try {
-    const weekly    = getWeeklyStats();
-    const mem       = loadMemory();
-
-    // Top postponed categories
-    const patterns  = mem.postpone_patterns || {};
-    const topPostpone = Object.entries(patterns)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 5)
-      .map(([k, v]) => `${k} (${v}x)`)
-      .join(', ');
-
-    // Active habit streaks
-    const habits    = mem.habits || {};
-    const activeStreaks = Object.entries(habits)
-      .filter(([, h]) => h.streak > 0)
-      .sort((a, b) => b[1].streak - a[1].streak)
-      .map(([name, h]) => `${name}: ${h.streak} gün`)
-      .join(', ');
-
-    const contextLines = [
-      `Haftalık özet (son 7 gün):`,
-      `- Tamamlanan görevler: ${weekly.done}`,
-      `- Atlanan görevler: ${weekly.skipped}`,
-      `- Ertelenen görevler: ${weekly.postponed}`,
-      `- Tamamlama oranı: %${weekly.rate}`,
-    ];
-    if (topPostpone)   contextLines.push(`En çok ertelenen kategoriler: ${topPostpone}`);
-    if (activeStreaks) contextLines.push(`Aktif alışkanlık serileri: ${activeStreaks}`);
-
-    let summary;
-    try {
-      const r = await anthropic.messages.create({
-        model: MODEL, max_tokens: 500,
-        system: `Sen ${ASSISTANT_NAME}, ${USER_NAME}'in kişisel asistanısın. Haftalık motivasyon özeti yaz: samimi, içten, 4-5 cümle. Başarıları kutla, iyileştirme alanlarını nazikçe belirt. Türkçe yaz.`,
-        messages: [{
-          role: 'user',
-          content: contextLines.join('\n') + '\n\nBu istatistiklere göre motive edici bir haftalık özet yaz.',
-        }],
-      });
-      summary = r.content[0].text.trim();
-    } catch {
-      summary = weekly.rate >= 70
-        ? `${USER_NAME}, bu hafta harika bir performans gösterdiniz! %${weekly.rate} tamamlama oranıyla ${weekly.done} görev tamamladınız. 🎉`
-        : `${USER_NAME}, bu hafta ${weekly.done} görev tamamladınız. Önümüzdeki hafta daha da iyi olacak! 💪`;
-    }
-
-    const lines = [`📊 *Haftalık Özet*\n`, summary, `\n📈 Bu hafta: ${weekly.done} tamamlandı • ${weekly.skipped} atlandı • ${weekly.postponed} ertelendi (%${weekly.rate})`];
-    if (activeStreaks) lines.push(`🔥 Aktif seriler: ${activeStreaks}`);
-
-    notifyAll(lines.join('\n'));
-    console.log('[CRON] Pazar haftalık özet gönderildi.');
-  } catch (e) {
-    console.error('[CRON] Haftalık özet hatası:', e.message);
-  }
-}, { timezone: TZ });
-
-// ─── Inactivity check (every 10 min, fires after 90 min silence) ─────────────
-const INACTIVITY_MS = 90 * 60 * 1000; // 90 minutes
-
-const INACTIVITY_MESSAGES = [
-  `${USER_NAME}, bir süredir sessizsiniz 🤔 Her şey yolunda mı? Görevlerde yardımcı olayım mı?`,
-  `${USER_NAME}, uzun süredir haber yok 😊 Devam eden görevleriniz var, nasıl gidiyor?`,
-  `${USER_NAME}? 🌸 Merak ettim, bir şeye ihtiyacınız var mı?`,
-  `${USER_NAME}, görevler sizi bekliyor 📋 Hazır olduğunuzda buradayım!`,
-];
-
-setInterval(() => {
-  if (!inactivityFired && Date.now() - lastMessageAt >= INACTIVITY_MS) {
-    inactivityFired = true;
-    const msg = INACTIVITY_MESSAGES[Math.floor(Math.random() * INACTIVITY_MESSAGES.length)];
-    send(msg);
-    console.log('[INACTIVITY] Uyarı gönderildi.');
-  }
-}, 10 * 60 * 1000); // check every 10 minutes
-
-// ─── DB Adapter (optional — zero-impact if absent) ───────────────────────────
-const dbAdapter = (() => { try { return require('./db-adapter'); } catch { return null; } })();
-if (dbAdapter) console.log('[SYS] DB-Adapter bağlandı — görevler web uygulamasıyla senkronize edilecek.');
-
-// ─── Load saved schedules ────────────────────────────────────────────────────
-registerSavedSchedules();
-
-// ─── Start ────────────────────────────────────────────────────────────────────
-console.log('[SYS] Sistem başlatılıyor...');
-
-(async () => {
-  if (dbAdapter) {
-    try {
-      const saved = await dbAdapter.getTodayTasks();
-      if (saved && saved.length) {
-        tasks = saved.map(t => ({ id: t.id, title: t.title, time: t.time, status: t.status || 'pending' }));
-        const maxNum = saved.reduce((m, t) => {
-          const n = parseInt(String(t.id).replace(/\D/g, ''));
-          return isNaN(n) ? m : Math.max(m, n + 1);
-        }, idCounter);
-        idCounter = maxNum;
-        console.log(`[SYS] ${tasks.length} görev web uygulamasından yüklendi.`);
-      }
-    } catch (e) {
-      console.warn('[SYS] Görevler yüklenemedi:', e.message);
-    }
-
-    // Load conversation history
-    try {
-      const savedHistory = await dbAdapter.getConversationHistory();
-      if (savedHistory && savedHistory.length) {
-        conversationHistory.push(...savedHistory);
-        console.log(`[SYS] ${conversationHistory.length} mesaj geçmişi yüklendi.`);
-      }
-    } catch (e) {
-      console.warn('[SYS] Konuşma geçmişi yüklenemedi:', e.message);
-    }
-
-    // Load routines and register their cron jobs
-    try {
-      const savedRoutines = await dbAdapter.getRoutines();
-      if (savedRoutines && savedRoutines.length) {
-        routines = savedRoutines;
-        console.log(`[SYS] ${routines.length} rutin yüklendi.`);
-        for (const r of routines) {
-          if (r.time) {
-            const s = { time: r.time, action: 'routine', text: r.text, description: r.text };
-            registerSchedule(s);
-          }
-        }
-      }
-    } catch (e) {
-      console.warn('[SYS] Rutinler yüklenemedi:', e.message);
-    }
-
-    // Load today's Google Calendar events into memory for context
-    try {
-      const calEvents = await dbAdapter.getCalendarEvents();
-      if (Array.isArray(calEvents) && calEvents.length) {
-        const mem = loadMemory();
-        mem.calendar_today = calEvents.map(e => `${e.allDay ? 'Tüm gün' : e.start} — ${e.title}`);
-        saveMemory(mem);
-        console.log(`[SYS] ${calEvents.length} Google Takvim etkinliği yüklendi.`);
-      }
-    } catch (e) {
-      console.warn('[SYS] Google Takvim yüklenemedi:', e.message);
-    }
-  }
-
-  const mem        = loadMemory();
-  const isFirstRun = conversationHistory.length === 0 && !mem.onboarding_done && mem.rules.length === 0;
-
-  if (isFirstRun) {
-    const onboardingMsg =
-`Merhaba! 👋 Ben ${ASSISTANT_NAME}, sizin kişisel asistanınızım.
-
-Sizi daha iyi tanımak ve en iyi şekilde yardımcı olmak için birkaç şey sormak istiyorum:
-
-1️⃣ Ne iş yapıyorsunuz? (sektör, rol, günlük iş akışı)
-2️⃣ Genellikle kaçta işe başlayıp kaçta bitiriyorsunuz?
-3️⃣ En çok hangi konularda yardıma ihtiyaç duyuyorsunuz? (planlama, mesaj yazma, hatırlatma, araştırma...)
-4️⃣ Haftalık düzenli programınız var mı? (toplantılar, spor, ders gibi)
-5️⃣ Benden ne bekliyorsunuz — nasıl bir asistan olayım?
-
-Bu bilgilerle size çok daha kişisel ve etkili yardım sunabilirim 😊`;
-    send(onboardingMsg);
-    // Mark onboarding as started so we don't repeat on next restart
-    mem.onboarding_done = true;
-    saveMemory(mem);
-  } else {
-    const pendingCount = tasks.filter(t => t.status === 'pending').length;
-    const doneCount    = tasks.filter(t => t.status === 'done').length;
-    const startupMsg = tasks.length
-      ? `Merhaba ${USER_NAME}! 👋 Bugün ${doneCount} görev tamamlandı, ${pendingCount} bekliyor 💪\n\n${planText()}`
-      : `Merhaba ${USER_NAME}! 👋 Ben ${ASSISTANT_NAME}, bugün size yardımcı olmak için buradayım 😊`;
-    send(startupMsg);
-  }
-
-  // ─── WhatsApp init (optional) ──────────────────────────────────────────────
-  const waEnabled = process.env.WA_ENABLED === 'true' || !!process.env.ALLOWED_WA_NUMBERS;
-  if (waEnabled) {
-    waModule = (() => { try { return require('./whatsapp'); } catch (e) { console.warn('[WA] whatsapp.js yüklenemedi:', e.message); return null; } })();
-    if (waModule) {
-      waModule.initWhatsApp({
-        telegramBot:    bot,
-        telegramChatId: CHAT_ID,
-
-        // Group message → record student activity (no agent response)
-        onGroupMessage: (phone, name, message, groupJid) => {
-          studentsModule?.recordActivity(phone, name, message, groupJid);
-        },
-
-        // Text message from WhatsApp → run through agent
-        onText: async (text, jid) => {
-          lastMessageAt   = Date.now();
-          inactivityFired = false;
-          await runAgentFromWA(text, jid);
-        },
-
-        // Image from WhatsApp → extract tasks, ask Telegram confirmation
-        onImage: async (buffer, caption, jid) => {
-          lastMessageAt   = Date.now();
-          inactivityFired = false;
-          send('⏳ WhatsApp görseli analiz ediliyor...');
-          const items = await extractTasksFromPhoto(buffer, caption).catch(() => []);
-          if (!items.length) {
-            send('❌ WhatsApp görselinde görev bulunamadı.');
-            waModule?.sendWA(jid, '❌ Görselde görev bulunamadı.').catch(() => {});
-            return;
-          }
-          const withTime    = items.filter(i => i.time && parseTime(i.time));
-          const withoutTime = items.filter(i => !i.time || !parseTime(i.time));
-          const added = [];
-          for (const item of withTime) {
-            const t = parseTime(item.time);
-            if (t && !slotTaken(t) && tasks.length < MAX_TASKS) added.push(addTask(item.title, t));
-          }
-          if (withoutTime.length && tasks.length < MAX_TASKS) {
-            const plan = await generateDailyPlan(withoutTime.map(i => i.title).join(', ')).catch(() => null);
-            if (plan) for (const b of plan) {
-              const t = parseTime(b.time);
-              if (t && !slotTaken(t) && tasks.length < MAX_TASKS) added.push(addTask(b.title, t));
-            }
-          }
-          const reply = added.length
-            ? '✅ WhatsApp görselinden eklendi:\n' + added.map(t => `${t.time} — ${t.title}`).join('\n')
-            : '❌ Görev eklenemedi (slot dolu veya limit aşıldı).';
-          send(reply);
-          waModule?.sendWA(jid, reply).catch(() => {});
-        },
-      }).catch(e => console.error('[WA] initWhatsApp hatası:', e.message));
-    }
-  }
-})();
+start().catch(e => { console.error('[SYS] Başlatma hatası:', e); process.exit(1); });

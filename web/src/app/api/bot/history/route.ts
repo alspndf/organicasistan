@@ -1,17 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 
-function isBotAuthorized(req: NextRequest) {
-  const secret = req.headers.get('x-bot-secret')
-  return secret === (process.env.BOT_SECRET || 'organic-bot-internal')
-}
-
-async function getBotUserId(req: NextRequest): Promise<string | null> {
-  const userId = req.headers.get('x-bot-user-id')
-  if (!userId) return null
-  const user = await prisma.user.findUnique({ where: { id: userId }, select: { id: true } })
-  return user?.id ?? null
-}
+import { isBotAuthorized, getBotUserId } from '@/lib/bot-auth'
 
 export async function GET(req: NextRequest) {
   if (!isBotAuthorized(req)) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })

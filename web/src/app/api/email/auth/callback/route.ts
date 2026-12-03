@@ -1,61 +1,50 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { auth } from '@/lib/auth'
 import { exchangeCode } from '@/lib/gmail'
 import { prisma } from '@/lib/prisma'
 import { encrypt } from '@/lib/encryption'
 
 export async function GET(req: NextRequest) {
+  const session = await auth()
+  if (!session?.user?.id) {
+    return NextResponse.redirect(new URL('/login', req.url))
+  }
+
+  const userId = session.user.id as string
   const { searchParams } = new URL(req.url)
-  const code  = searchParams.get('code')
-  const state = searchParams.get('state')
-  const error = searchParams.get('error')
-
-  // Decode userId, base, and redirectUri from state param (set in /api/email/auth)
-  let userId: string
-  let base: string
-  let redirectUri: string
-  try {
-    if (!state) throw new Error('state missing')
-    const decoded = JSON.parse(Buffer.from(state, 'base64').toString('utf-8'))
-    userId      = decoded.userId
-    base        = decoded.base || new URL(req.url).origin
-    redirectUri = decoded.redirectUri || `${base}/api/email/auth/callback`
-    if (!userId) throw new Error('userId missing')
-  } catch {
-    console.error('[email/callback] invalid state param:', state)
-    return NextResponse.redirect(new URL('/settings?gmail=error&reason=invalid_state', req.url))
-  }
-
-  if (error) {
-    console.error('[email/callback] OAuth error from Google:', error)
-    return NextResponse.redirect(`${base}/settings?gmail=error&reason=${encodeURIComponent(error)}`)
-  }
+  const code = searchParams.get('code')
 
   if (!code) {
-    return NextResponse.redirect(`${base}/settings?gmail=error&reason=no_code`)
+    return NextResponse.redirect(new URL('/email?error=no_code', req.url))
   }
 
   try {
-    const tokens = await exchangeCode(code, redirectUri)
+    const tokens = await exchangeCode(code)
 
-    if (!tokens.refresh_token) {
-      console.warn('[email/callback] no refresh_token returned — user may need to revoke and re-auth')
-    }
-
-    const encAccessToken  = tokens.access_token  ? encrypt(tokens.access_token)  : null
+    const encAccessToken = tokens.access_token ? encrypt(tokens.access_token) : null
     const encRefreshToken = tokens.refresh_token ? encrypt(tokens.refresh_token) : null
-    const tokenExpiry     = tokens.expiry_date   ? new Date(tokens.expiry_date)  : null
+    const tokenExpiry = tokens.expiry_date ? new Date(tokens.expiry_date) : null
 
     await prisma.emailConnection.upsert({
       where: { userId },
-      update:  { provider: 'gmail', accessToken: encAccessToken, refreshToken: encRefreshToken, tokenExpiry },
-      create:  { userId, provider: 'gmail', accessToken: encAccessToken, refreshToken: encRefreshToken, tokenExpiry },
+      update: {
+        provider: 'gmail',
+        accessToken: encAccessToken,
+        refreshToken: encRefreshToken,
+        tokenExpiry,
+      },
+      create: {
+        userId,
+        provider: 'gmail',
+        accessToken: encAccessToken,
+        refreshToken: encRefreshToken,
+        tokenExpiry,
+      },
     })
 
-    console.log(`[email/callback] Gmail connected for userId=${userId}`)
-    return NextResponse.redirect(`${base}/settings?gmail=connected`)
+    return NextResponse.redirect(new URL('/email?connected=1', req.url))
   } catch (err) {
     console.error('[email/callback] error:', err)
-    const reason = err instanceof Error ? err.message : 'exchange_failed'
-    return NextResponse.redirect(`${base}/settings?gmail=error&reason=${encodeURIComponent(reason)}`)
+    return NextResponse.redirect(new URL('/email?error=exchange_failed', req.url))
   }
 }

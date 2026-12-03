@@ -13,6 +13,7 @@ import {
   LogOut,
   Repeat2,
   CalendarCheck,
+  Sparkles,
 } from 'lucide-react'
 
 interface SidebarProps {
@@ -29,6 +30,7 @@ const navItems = [
   { href: '/routines', icon: Repeat2, label: 'Günlük Rutinler' },
   { href: '/schedule', icon: Calendar, label: 'Haftalık Plan' },
   { href: '/chat', icon: MessageSquare, label: 'Sohbet' },
+  { href: '/assistant', icon: Sparkles, label: 'Asistan' },
   { href: '/email', icon: Mail, label: 'E-posta' },
   { href: '/settings', icon: Settings, label: 'Ayarlar' },
 ]
